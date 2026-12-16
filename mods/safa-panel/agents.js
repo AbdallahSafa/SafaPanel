@@ -30,6 +30,7 @@ const STATUS = { working: G.cyan, blocked: G.red, error: G.red, done: G.phosphor
 const RANK = { blocked: 0, error: 0, working: 1, done: 2, idle: 3 };
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
+const short = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 function guess(text, leads) {
   if (leads || /orchestrat|coordinat|\blead\b/.test(text)) return "orchestrator";
@@ -213,9 +214,7 @@ export class AgentsTab {
   meshPill(agent, key) {
     const chs = agent.meshChannels ?? [];
     const linked = chs.length > 0;
-    const first = chs[0] ?? "";
-    const short = first.length > 10 ? `${first.slice(0, 9)}…` : first;
-    const label = linked ? `#${short}${chs.length > 1 ? `+${chs.length - 1}` : ""}` : "+PAIR";
+    const label = linked ? `#${short(chs[0], 10)}${chs.length > 1 ? `+${chs.length - 1}` : ""}` : "+PAIR";
     const tip = linked
       ? `Linked to ${chs.map(c => `#${c}`).join(", ")} (${MESH_LABEL}). Click to change or unlink.`
       : "Private (not linked to Safa Mesh). Click to link to a channel.";
@@ -252,9 +251,9 @@ export class AgentsTab {
       .child(h_flex().flex_wrap().items_center().gap(5)
         .children(known.map(ch => {
           const isOn = linked.includes(ch.id);
-          return pill(`link-${key}-${ch.id}`, `#${ch.id}`, G.cyan, isOn)
+          return pill(`link-${key}-${ch.id}`, `#${short(ch.id, 22)}`, G.cyan, isOn)
             .text_size(9.5).px(7)
-            .tooltip(`${ch.title} — click to link (Shift-click to toggle multi-channel)`)
+            .tooltip(`#${ch.id}${ch.title !== ch.id ? ` · ${ch.title}` : ""} — click to link only here, Shift-click to add/remove`)
             .on_click((e, cx) => {
               if (e?.modifiers?.shift) {
                 const next = isOn ? linked.filter(c => c !== ch.id) : [...linked, ch.id];

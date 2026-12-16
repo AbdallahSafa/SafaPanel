@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -1236,5 +1236,266 @@ describe("Safa Mesh E2E: real safa-hub + WS + 4 real safa-mcp stdio servers", ()
       rosterAfterUnlink.members.map((m) => m.member_id),
       ["partner/t20"]
     );
+  });
+});
+
+describe("Safa Mesh E2E: same-laptop agent-to-agent sharing (safa/t10 -> safa/t11)", () => {
+  let tmpDir;
+  let token;
+  let hub;
+  let hcSafa;
+  let t10; // safa/t10 linked to team
+  let t11; // safa/t11 linked to team
+  let t12; // safa/t12 linked to side,team (multi-channel, `side` is its default)
+  let partner; // partner/t20 on another laptop, linked to team
+
+  const safaTerminals = (t11Labels) => [
+    { address: "t10", name: "backend", cwd: "/", state: "live", labels: { "safa.mesh": "team" } },
+    { address: "t11", name: "frontend", cwd: "/", state: "live", labels: t11Labels },
+    { address: "t12", name: "infra", cwd: "/", state: "live", labels: { "safa.mesh": "side,team" } },
+  ];
+
+  async function hubApi(method, apiPath, body) {
+    const res = await fetch(`${hub.url}${apiPath}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, json: await res.json() };
+  }
+
+  before(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "safa-mesh-e2e-local-"));
+    const configPath = path.join(tmpDir, "nonexistent-config.json");
+    token = `e2e_${crypto.randomBytes(24).toString("hex")}`;
+    hub = await startRealHub({ dbPath: path.join(tmpDir, "hub.db"), token, configPath });
+
+    for (const id of ["team", "side"]) {
+      const res = await hubApi("POST", "/api/channels", { id, title: id, created_by: "safa" });
+      assert.equal(res.status, 201);
+    }
+
+    hcSafa = createFakeHc(tmpDir, "safa", safaTerminals({ "safa.mesh": "team" }));
+    const hcPartner = createFakeHc(tmpDir, "partner", [
+      { address: "t20", name: "reviewer", cwd: "/", state: "live", labels: { "safa.mesh": "team" } },
+    ]);
+    const common = { url: hub.url, token, configPath };
+    [t10, t11, t12, partner] = await Promise.all([
+      spawnRealMcp({ ...common, user: "safa", terminal: "t10", hcBin: hcSafa.hcBin }),
+      spawnRealMcp({ ...common, user: "safa", terminal: "t11", hcBin: hcSafa.hcBin }),
+      spawnRealMcp({ ...common, user: "safa", terminal: "t12", hcBin: hcSafa.hcBin }),
+      spawnRealMcp({ ...common, user: "partner", terminal: "t20", hcBin: hcPartner.hcBin }),
+    ]);
+  });
+
+  after(async () => {
+    const clients = [t10, t11, t12, partner].filter(Boolean);
+    await Promise.all(clients.map((c) => c.close()));
+    for (const c of clients) {
+      assert.equal(c.stderr, "", `Unexpected stderr from safa-mcp (${c.user}/${c.terminal})`);
+    }
+    if (hub) assert.equal(await hub.stop(), 0);
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("delivers a direct message between two agents of the same user, and only to the target", async () => {
+    const sent = await t10.callToolJson("mesh_send", { to: "safa/t11", message: "API is ready on :8080" });
+    assert.equal(sent.channel, "team");
+    assert.equal(sent.message.from_user, "safa");
+    assert.equal(sent.message.from_agent, "safa/t10");
+
+    const inbox11 = await t11.callToolJson("mesh_inbox", { mark_read: true });
+    assert.deepEqual(inbox11.messages.map((m) => m.body), ["API is ready on :8080"]);
+    assert.deepEqual(inbox11.marked_read, [sent.message.id]);
+    assert.equal(inbox11.messages[0].state, "read");
+
+    // The sender does not see its own message; a sibling agent it wasn't addressed to doesn't either
+    assert.deepEqual((await t10.callToolJson("mesh_inbox")).messages, []);
+    assert.deepEqual((await t12.callToolJson("mesh_inbox", { channel: "team" })).messages, []);
+
+    // t11 replies in-thread
+    const reply = await t11.callToolJson("mesh_send", {
+      to: "safa/t10",
+      reply_to: sent.message.id,
+      message: "Wiring the client now",
+    });
+    const inbox10 = await t10.callToolJson("mesh_inbox");
+    assert.deepEqual(inbox10.messages.map((m) => m.id), [reply.message.id]);
+    assert.equal(inbox10.messages[0].reply_to, sent.message.id);
+  });
+
+  it("shares broadcasts and context between same-user agents and with the partner laptop", async () => {
+    const bc = await t10.callToolJson("mesh_send", { to: "all", message: "Deploy freeze at 5pm" });
+    for (const agent of [t11, partner]) {
+      const inbox = await agent.callToolJson("mesh_inbox");
+      assert.ok(inbox.messages.some((m) => m.id === bc.message.id), `${agent.terminal} sees broadcast`);
+    }
+    const t12Team = await t12.callToolJson("mesh_inbox", { channel: "team" });
+    assert.ok(t12Team.messages.some((m) => m.id === bc.message.id));
+    assert.ok(!(await t10.callToolJson("mesh_inbox")).messages.some((m) => m.id === bc.message.id));
+    // t12's default channel is `side`, which never sees team traffic
+    assert.deepEqual((await t12.callToolJson("mesh_inbox")).messages, []);
+
+    await t10.callToolJson("mesh_context_write", { key: "api-contract", content: "GET /v1/users" });
+    const fromSibling = await t11.callToolJson("mesh_context_read", { key: "api-contract" });
+    assert.equal(fromSibling.entry.content, "GET /v1/users");
+    assert.equal(fromSibling.entry.updated_by, "safa/backend");
+    const fromPartner = await partner.callToolJson("mesh_context_read", { key: "api-contract" });
+    assert.equal(fromPartner.entry.content, "GET /v1/users");
+
+    // Cross-laptop direct message lands with the right local agent only
+    const dm = await partner.callToolJson("mesh_send", { to: "safa/t11", message: "LGTM from review" });
+    assert.ok((await t11.callToolJson("mesh_inbox")).messages.some((m) => m.id === dm.message.id));
+    assert.ok(!(await t10.callToolJson("mesh_inbox")).messages.some((m) => m.id === dm.message.id));
+  });
+
+  it("does not drop an old direct message buried under 100+ newer channel messages", async () => {
+    const dm = await t10.callToolJson("mesh_send", { to: "safa/t11", message: "Buried but important" });
+    for (let i = 0; i < 120; i++) {
+      const res = await hubApi("POST", "/api/channels/team/messages", {
+        from_user: "partner",
+        from_agent: "partner/t20",
+        to_target: "partner/t21",
+        body: `chatter ${i}`,
+      });
+      assert.equal(res.status, 201);
+    }
+    const inbox = await t11.callToolJson("mesh_inbox");
+    assert.ok(
+      inbox.messages.some((m) => m.id === dm.message.id),
+      "direct message must survive newer unrelated traffic"
+    );
+    assert.ok(inbox.messages.every((m) => !m.body.startsWith("chatter")));
+  });
+
+  it("enforces multi-channel opt-in and revokes access the moment a terminal is unlinked", async () => {
+    const side = await t12.callToolJson("mesh_context_write", { key: "infra-plan", content: "side only" });
+    assert.equal(side.channel, "side");
+    const denied = await t11.callToolError("mesh_context_read", { key: "infra-plan", channel: "side" });
+    assert.match(denied, /Access denied/);
+    assert.equal(
+      (await t11.callToolJson("mesh_context_list")).entries.some((e) => e.key === "infra-plan"),
+      false
+    );
+
+    hcSafa.update(safaTerminals({}));
+    const status = await t11.callToolJson("mesh_status");
+    assert.equal(status.linked, false);
+    assert.equal(await t11.callToolError("mesh_inbox"), UNLINKED_ERROR_MESSAGE);
+    assert.equal(
+      await t11.callToolError("mesh_send", { to: "safa/t10", message: "still here?" }),
+      UNLINKED_ERROR_MESSAGE
+    );
+    // Siblings are unaffected
+    assert.equal((await t10.callToolJson("mesh_status")).linked, true);
+  });
+});
+
+describe("install.sh --mesh-mcp idempotency and file safety", () => {
+  const REPO = path.resolve(__dirname, "..");
+  let tmpDir;
+  let home;
+  let fakeBin;
+  let codexLog;
+
+  function runInstall(...args) {
+    return execFileSync("sh", [path.join(REPO, "install.sh"), ...args], {
+      env: {
+        HOME: home,
+        HERDR_APP_HOME: path.join(tmpDir, "herdr-app"),
+        SAFA_BIN_DIR: path.join(tmpDir, "bin"),
+        TMPDIR: tmpDir,
+        PATH: `${fakeBin}:/usr/bin:/bin`,
+      },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+
+  before(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "safa-install-"));
+    home = path.join(tmpDir, "home");
+    fakeBin = path.join(tmpDir, "fakebin");
+    codexLog = path.join(tmpDir, "codex.log");
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.mkdirSync(fakeBin);
+    // Only jq and a fake codex on PATH: never touch the real agent CLIs' configs
+    const jq = ["/usr/bin/jq", "/opt/homebrew/bin/jq", "/usr/local/bin/jq"].find((p) => fs.existsSync(p));
+    assert.ok(jq, "jq is required for install.sh tests");
+    fs.symlinkSync(jq, path.join(fakeBin, "jq"));
+    const registered = path.join(tmpDir, "codex.registered");
+    fs.writeFileSync(
+      path.join(fakeBin, "codex"),
+      `#!/bin/sh\necho "$*" >> "${codexLog}"\n` +
+        `if [ "$2" = get ]; then [ -f "${registered}" ]; exit $?; fi\n` +
+        `if [ "$2" = add ]; then touch "${registered}"; fi\n`,
+      { mode: 0o755 }
+    );
+  });
+
+  after(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("merges into ~/.claude.json keeping its mode, symlink, other keys and the user's env", () => {
+    const dotfiles = path.join(tmpDir, "dotfiles");
+    fs.mkdirSync(dotfiles);
+    const real = path.join(dotfiles, "claude.json");
+    fs.writeFileSync(
+      real,
+      JSON.stringify({
+        oauthAccount: { emailAddress: "someone@example.com" },
+        mcpServers: {
+          other: { command: "other-mcp", args: [] },
+          "safa-mesh": { command: "/old/safa-mcp", args: [], env: { SAFA_MESH_USER: "safa" } },
+        },
+      })
+    );
+    fs.chmodSync(real, 0o600);
+    const link = path.join(home, ".claude.json");
+    fs.symlinkSync(real, link);
+
+    const out1 = runInstall("--mesh-mcp");
+    assert.match(out1, /Registered safa-mesh MCP server in .*\.claude\.json/);
+    assert.equal(fs.lstatSync(link).isSymbolicLink(), true, "symlink must be preserved");
+    assert.equal(fs.statSync(real).mode & 0o777, 0o600, "mode must stay 0600");
+
+    const cfg = JSON.parse(fs.readFileSync(real, "utf8"));
+    assert.equal(cfg.oauthAccount.emailAddress, "someone@example.com");
+    assert.deepEqual(cfg.mcpServers.other, { command: "other-mcp", args: [] });
+    assert.deepEqual(cfg.mcpServers["safa-mesh"], {
+      command: path.join(tmpDir, "bin", "safa-mcp"),
+      args: [],
+      env: { SAFA_MESH_USER: "safa" },
+    });
+    assert.equal(
+      fs.readlinkSync(path.join(tmpDir, "bin", "safa-mcp")),
+      path.join(REPO, "mesh", "bin", "safa-mcp")
+    );
+
+    // Second run: nothing to change, file untouched, Codex not re-added
+    const before = fs.readFileSync(real, "utf8");
+    const out2 = runInstall("--mesh-mcp");
+    assert.match(out2, /already registered in .*\.claude\.json/);
+    assert.match(out2, /already registered in Codex/);
+    assert.equal(fs.readFileSync(real, "utf8"), before);
+    const codexCalls = fs.readFileSync(codexLog, "utf8").trim().split("\n");
+    assert.equal(codexCalls.filter((c) => c.startsWith("mcp add")).length, 1);
+    assert.deepEqual(
+      fs.readdirSync(tmpDir).filter((f) => f.startsWith("safa-mesh-mcp.")),
+      [],
+      "no temp files left behind"
+    );
+  });
+
+  it("leaves an unparseable ~/.claude.json untouched and fails loudly", () => {
+    const link = path.join(home, ".claude.json");
+    fs.rmSync(link);
+    fs.writeFileSync(link, "{ not json", { mode: 0o600 });
+    assert.throws(() => runInstall("--mesh-mcp"), /Could not parse/);
+    assert.equal(fs.readFileSync(link, "utf8"), "{ not json");
   });
 });

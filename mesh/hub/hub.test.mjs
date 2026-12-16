@@ -12,8 +12,10 @@ import {
   openDb,
   slugifyChannelId,
 } from './db.mjs';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
 import { createHub, HUB_VERSION, parseCliArgs, runInit } from './server.mjs';
-import { computeAcceptKey, OPCODE } from './ws.mjs';
+import { attachWebSocketServer, computeAcceptKey, isValidCloseCode, OPCODE } from './ws.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SAFA_HUB_BIN = path.resolve(__dirname, '..', 'bin', 'safa-hub');
@@ -444,6 +446,79 @@ describe('db.mjs unit tests', () => {
       // Delete context also cleans revisions
       assert.equal(db.deleteContext('sprint-14', 'api-contract'), true);
       assert.equal(db.getContext('sprint-14', 'api-contract'), null);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('opens file DBs in WAL mode with busy_timeout so concurrent writers wait instead of failing', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'safa-db-pragma-'));
+    const dbFile = path.join(tmpDir, 'hub.db');
+    const a = openDb(dbFile);
+    const b = openDb(dbFile);
+    try {
+      for (const db of [a, b]) {
+        assert.equal(db.sqlite.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+        assert.equal(db.sqlite.prepare('PRAGMA busy_timeout').get().timeout, 5000);
+        assert.equal(db.sqlite.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
+        // NORMAL (1) is the WAL-safe setting
+        assert.equal(db.sqlite.prepare('PRAGMA synchronous').get().synchronous, 1);
+      }
+      // Two handles on one file (hub + `--init`) see each other's writes
+      a.createChannel({ id: 'shared', title: 'Shared', created_by: 'safa' });
+      assert.equal(b.channelExists('shared'), true);
+    } finally {
+      a.close();
+      b.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects presence owners/terminals that would make member ids ambiguous', () => {
+    const db = openDb(':memory:');
+    try {
+      db.createChannel({ id: 'ch-a', title: 'A', created_by: 'safa' });
+      for (const owner of ['a/b', 'two words', 'x,y', 'tab\there', 'n'.repeat(65)]) {
+        assert.throws(
+          () => db.replacePresence({ owner, agents: [] }),
+          (err) => err.status === 400 && err.code === 'validation_error',
+          `owner ${JSON.stringify(owner)} should be rejected`
+        );
+      }
+      const res = db.replacePresence({
+        owner: 'safa',
+        agents: [
+          { channel_id: 'ch-a', terminal: 't10' },
+          { channel_id: 'ch-a', terminal: 'laptop/t11' },
+          { channel_id: 'ch-a', terminal: 't1,t2' },
+          { channel_id: 'ch-a', terminal: 'bad term' },
+        ],
+      });
+      assert.equal(res.count, 2);
+      assert.deepEqual(
+        db.listMembers('ch-a').map((m) => m.member_id).sort(),
+        ['safa/laptop/t11', 'safa/t10']
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('filters messages by multiple targets and caps the number of filter values', () => {
+    const db = openDb(':memory:');
+    try {
+      db.createChannel({ id: 'ch-a', title: 'A', created_by: 'safa' });
+      db.createMessage('ch-a', { from_user: 'safa', from_agent: 'safa/t10', to_target: 'safa/t11', body: 'hi t11' });
+      db.createMessage('ch-a', { from_user: 'safa', from_agent: 'safa/t10', to_target: 'safa/t12', body: 'hi t12' });
+      db.createMessage('ch-a', { from_user: 'partner', from_agent: 'partner/t20', to_target: 'all', body: 'hi all' });
+      const got = db.listMessages('ch-a', { to: 'safa/t11,user:safa,all', state: 'unread,delivered' });
+      assert.deepEqual(got.map((m) => m.body).sort(), ['hi all', 'hi t11']);
+
+      const tooMany = Array.from({ length: 33 }, (_, i) => `u/t${i}`).join(',');
+      assert.throws(
+        () => db.listMessages('ch-a', { to: tooMany }),
+        (err) => err.status === 400 && err.code === 'validation_error'
+      );
     } finally {
       db.close();
     }
@@ -976,6 +1051,105 @@ describe('Hub HTTP REST & RFC 6455 WebSocket integration', () => {
       piped.client.close();
     }
   });
+
+  it('closes with 1007 on invalid UTF-8 and 1002 on reserved/invalid close codes', async () => {
+    assert.equal(isValidCloseCode(1000), true);
+    assert.equal(isValidCloseCode(4000), true);
+    for (const code of [0, 999, 1004, 1005, 1006, 1015, 2000, 5000]) {
+      assert.equal(isValidCloseCode(code), false, `close code ${code}`);
+    }
+
+    const badUtf8 = await connectRawWs({ port: info.port, pathAndQuery: `/ws?token=${TOKEN}` });
+    await badUtf8.client.nextJson(); // hello
+    try {
+      badUtf8.client.sendFrame(OPCODE.TEXT, Buffer.from([0x7b, 0xff, 0xfe, 0x7d]));
+      const frame = await badUtf8.client.nextFrame();
+      assert.equal(frame.opcode, OPCODE.CLOSE);
+      assert.equal(frame.payload.readUInt16BE(0), 1007);
+    } finally {
+      badUtf8.client.close();
+    }
+
+    for (const code of [1005, 999]) {
+      const conn = await connectRawWs({ port: info.port, pathAndQuery: `/ws?token=${TOKEN}` });
+      await conn.client.nextJson(); // hello
+      try {
+        const payload = Buffer.alloc(2);
+        payload.writeUInt16BE(code, 0);
+        conn.client.sendFrame(OPCODE.CLOSE, payload);
+        const frame = await conn.client.nextFrame();
+        assert.equal(frame.opcode, OPCODE.CLOSE);
+        assert.equal(frame.payload.readUInt16BE(0), 1002, `client close code ${code}`);
+      } finally {
+        conn.client.close();
+      }
+    }
+  });
+
+  it('tears down the server side when a client half-closes without a close frame', async () => {
+    const before = hub.ws.clients.size;
+    const conn = await connectRawWs({ port: info.port, pathAndQuery: `/ws?token=${TOKEN}` });
+    await conn.client.nextJson(); // hello
+    assert.equal(hub.ws.clients.size, before + 1);
+
+    const serverClosed = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('server kept the half-closed socket open')), 3000);
+      conn.client.socket.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    conn.client.socket.end(); // FIN only; the socket stays readable on our side
+    await serverClosed;
+    assert.equal(hub.ws.clients.size, before);
+  });
+
+  it('guards rejected upgrade sockets against error events (no process crash)', () => {
+    const fakeSocket = new EventEmitter();
+    fakeSocket.destroyed = false;
+    fakeSocket.writable = true;
+    fakeSocket.resume = () => {};
+    fakeSocket.end = (_data, cb) => cb?.();
+    fakeSocket.destroy = () => {
+      fakeSocket.destroyed = true;
+    };
+    hub.ws.handleUpgrade(
+      { url: '/ws?token=wrong', method: 'GET', headers: {} },
+      fakeSocket,
+      Buffer.alloc(0)
+    );
+    // Without a listener this emit would throw ECONNRESET up to the event loop
+    assert.doesNotThrow(() => fakeSocket.emit('error', new Error('read ECONNRESET')));
+    assert.equal(fakeSocket.destroyed, true);
+  });
+
+  it('terminates clients that stop reading once their send queue exceeds maxBufferedBytes', async () => {
+    const server = http.createServer();
+    const ws = attachWebSocketServer(server, {
+      token: TOKEN,
+      heartbeatIntervalMs: 0,
+      maxBufferedBytes: 64 * 1024,
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const conn = await connectRawWs({ port, pathAndQuery: `/ws?token=${TOKEN}` });
+      await conn.client.nextJson(); // hello
+      conn.client.socket.pause(); // stop reading: kernel buffers fill, then Node's queue grows
+      assert.equal(ws.clients.size, 1);
+      const chunk = 'x'.repeat(256 * 1024);
+      for (let i = 0; i < 64 && ws.clients.size > 0; i++) {
+        ws.broadcastText(chunk);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.equal(ws.clients.size, 0, 'slow client should have been dropped');
+      conn.client.close();
+    } finally {
+      ws.closeAll();
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });
 
 // --- 3. CLI & Executable safa-hub Tests ---
@@ -996,6 +1170,20 @@ describe('CLI flags, --init, and mesh/bin/safa-hub binary', () => {
     assert.equal(parsed.db, '/tmp/test.db');
     assert.equal(parsed.token, 'abc123');
     assert.equal(parsed.init, true);
+  });
+
+  it('runInit tightens a pre-existing world-readable config.json to 0600', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'safa-hub-init-mode-'));
+    const cfgFile = path.join(tmpDir, 'config.json');
+    try {
+      fs.writeFileSync(cfgFile, JSON.stringify({ user: 'safa' }), { mode: 0o644 });
+      fs.chmodSync(cfgFile, 0o644);
+      const info = runInit({ dbPath: path.join(tmpDir, 'hub.db'), configPath: cfgFile, token: 'tok-abc-123' });
+      assert.equal(info.token, 'tok-abc-123');
+      assert.equal(fs.statSync(cfgFile).mode & 0o777, 0o600);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('runs --init and starts/stops via mesh/bin/safa-hub executable', async () => {

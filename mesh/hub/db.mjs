@@ -6,6 +6,20 @@ import { DatabaseSync } from 'node:sqlite';
 export const CHANNEL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const CONTEXT_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
 export const VALID_MESSAGE_STATES = new Set(['unread', 'delivered', 'read', 'dismissed']);
+// Owner handles and terminal addresses are joined as `${owner}/${terminal}` and
+// listed comma-separated in message filters, so neither may contain `/`, `,`,
+// whitespace, or control characters (a `machine/t7` terminal is still allowed).
+export const OWNER_RE = /^[^\s/,\p{Cc}]{1,64}$/u;
+export const TERMINAL_RE = /^[^\s,\p{Cc}]{1,128}$/u;
+const MAX_FILTER_VALUES = 32;
+
+export function isValidOwner(owner) {
+  return typeof owner === 'string' && OWNER_RE.test(owner);
+}
+
+export function isValidTerminal(terminal) {
+  return typeof terminal === 'string' && TERMINAL_RE.test(terminal);
+}
 
 export function isValidChannelId(id) {
   return typeof id === 'string' && CHANNEL_ID_RE.test(id);
@@ -255,10 +269,13 @@ export function openDb(dbPath = ':memory:') {
   }
 
   const sqlite = new DatabaseSync(dbPath);
-  sqlite.exec('PRAGMA foreign_keys = ON;');
+  // busy_timeout first so even the WAL switch waits out a concurrent writer
+  // (e.g. `safa-hub --init` racing a running hub) instead of throwing SQLITE_BUSY.
   sqlite.exec('PRAGMA busy_timeout = 5000;');
+  sqlite.exec('PRAGMA foreign_keys = ON;');
   if (dbPath !== ':memory:') {
     sqlite.exec('PRAGMA journal_mode = WAL;');
+    sqlite.exec('PRAGMA synchronous = NORMAL;');
   }
   sqlite.exec(SCHEMA_SQL);
 
@@ -497,6 +514,14 @@ export function openDb(dbPath = ':memory:') {
       err.status = 400;
       throw err;
     }
+    if (!isValidOwner(cleanOwner)) {
+      const err = new Error(
+        'owner must be 1-64 characters without whitespace, "/" or ","'
+      );
+      err.code = 'validation_error';
+      err.status = 400;
+      throw err;
+    }
     if (!Array.isArray(agents)) {
       const err = new Error('agents must be an array');
       err.code = 'validation_error';
@@ -520,7 +545,7 @@ export function openDb(dbPath = ':memory:') {
           typeof agent.channel_id === 'string' ? agent.channel_id.trim() : '';
         const terminal =
           typeof agent.terminal === 'string' ? agent.terminal.trim() : '';
-        if (!channelId || !terminal) continue;
+        if (!channelId || !isValidTerminal(terminal)) continue;
         if (!channelExists(channelId)) continue;
 
         const memberId = `${cleanOwner}/${terminal}`;
@@ -713,10 +738,20 @@ export function openDb(dbPath = ':memory:') {
     const params = [channelId];
 
     if (to) {
-      const targets = String(to)
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const targets = [
+        ...new Set(
+          String(to)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        ),
+      ];
+      if (targets.length > MAX_FILTER_VALUES) {
+        const err = new Error(`At most ${MAX_FILTER_VALUES} 'to' targets may be given`);
+        err.code = 'validation_error';
+        err.status = 400;
+        throw err;
+      }
       if (targets.length === 1) {
         clauses.push('to_target = ?');
         params.push(targets[0]);

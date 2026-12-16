@@ -6,13 +6,18 @@ import {
   resolveIdentity,
 } from "./identity.mjs";
 
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26"]);
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = {
   name: "safa-mesh",
   version: "0.1.0",
 };
 const HTTP_TIMEOUT_MS = 15_000;
+const INBOX_LIMIT = 100;
+// Mirrors CONTEXT_KEY_RE in mesh/hub/db.mjs. Checked before the key reaches a
+// URL: "." or ".." would otherwise be resolved as dot-segments by fetch and hit
+// a different hub route.
+export const CONTEXT_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
 
 export const TOOLS = [
   {
@@ -272,6 +277,33 @@ function normalizeEntry(entry) {
   };
 }
 
+/**
+ * Strip a bearer token (and any URL credentials/query) from text that is about
+ * to be shown to an agent, so a misbehaving hub or proxy echoing the
+ * Authorization header can never leak the shared secret into a transcript.
+ */
+export function redactSecrets(text, token) {
+  let out = String(text ?? "");
+  if (typeof token === "string" && token.length >= 4) {
+    out = out.split(token).join("[REDACTED]");
+  }
+  return out.replace(/(Bearer\s+)\S+/gi, "$1[REDACTED]");
+}
+
+export function displayHubUrl(rawUrl) {
+  if (!rawUrl) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return u.toString().replace(/\/+$/, "");
+  } catch {
+    return String(rawUrl).replace(/\/\/[^/@]*@/, "//").replace(/[?#].*$/, "");
+  }
+}
+
 async function hubRequest(config, method, apiPath, body) {
   if (!config.url) {
     throw new Error(
@@ -304,7 +336,9 @@ async function hubRequest(config, method, apiPath, body) {
   try {
     res = await fetch(url, init);
   } catch (err) {
-    throw new Error(`Failed to reach Safa Mesh hub at ${config.url}: ${err?.message ?? err}`);
+    throw new Error(
+      `Failed to reach Safa Mesh hub at ${displayHubUrl(config.url)}: ${err?.message ?? err}`
+    );
   }
 
   const rawText = await res.text();
@@ -333,13 +367,37 @@ async function hubRequest(config, method, apiPath, body) {
 
 export function createMcpHandler(options = {}) {
   const getConfig = options.loadConfig ?? (() => loadConfig({ env: options.env }));
+  // The terminal this process lives in never changes, but finding it by walking
+  // parent PIDs costs one `hc get` per live terminal (Codex strips HC_TERMINAL_ID
+  // from MCP server envs). Remember it; labels are still re-read on every call so
+  // unlinking takes effect immediately.
+  let cachedTerminal = null;
   const getIdentity =
-    options.resolveIdentity ?? ((config) => resolveIdentity({ env: options.env, config }));
+    options.resolveIdentity ??
+    ((config) => {
+      const identity = resolveIdentity({
+        env: options.env,
+        exec: options.exec,
+        hcBin: options.hcBin,
+        config,
+        terminalHint: cachedTerminal,
+      });
+      if (identity.terminal) cachedTerminal = identity.terminal;
+      return identity;
+    });
   const requestHub = options.hubRequest ?? hubRequest;
 
   async function callTool(name, args = {}) {
-    const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
     const config = getConfig();
+    try {
+      return await callToolInner(name, args, config);
+    } catch (err) {
+      return textError(redactSecrets(err?.message ?? String(err), config?.token));
+    }
+  }
+
+  async function callToolInner(name, args, config) {
+    const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
     const identity = getIdentity(config);
 
     if (name === "mesh_status") {
@@ -353,7 +411,7 @@ export function createMcpHandler(options = {}) {
         channels: identity.channels,
         defaultChannel: identity.defaultChannel,
         memberId: identity.memberId,
-        hubUrl: identity.hubUrl,
+        hubUrl: displayHubUrl(identity.hubUrl),
         configured: Boolean(config.url && config.token),
       });
     }
@@ -409,6 +467,9 @@ export function createMcpHandler(options = {}) {
           if (!key) {
             return textError("Parameter 'key' is required and must be a non-empty string.");
           }
+          if (!CONTEXT_KEY_RE.test(key)) {
+            return textError(`Invalid context key "${key}". Keys must match ${CONTEXT_KEY_RE}.`);
+          }
           const data = await requestHub(
             config,
             "GET",
@@ -428,6 +489,9 @@ export function createMcpHandler(options = {}) {
           const key = typeof safeArgs.key === "string" ? safeArgs.key.trim() : "";
           if (!key) {
             return textError("Parameter 'key' is required and must be a non-empty string.");
+          }
+          if (!CONTEXT_KEY_RE.test(key)) {
+            return textError(`Invalid context key "${key}". Keys must match ${CONTEXT_KEY_RE}.`);
           }
           if (typeof safeArgs.content !== "string") {
             return textError("Parameter 'content' is required and must be a string.");
@@ -494,13 +558,21 @@ export function createMcpHandler(options = {}) {
           const markRead = safeArgs.mark_read === true;
           const includeSelf = safeArgs.include_self === true;
 
+          const userTarget = `user:${identity.user}`;
+          // Filter on the hub: fetching the newest N channel messages and
+          // filtering here silently dropped direct messages (including ones
+          // from this user's other local agents) once N newer messages piled up.
+          const query = new URLSearchParams({
+            to: [memberId, userTarget, "all"].join(","),
+            state: includeRead ? "unread,delivered,read" : "unread,delivered",
+            limit: String(INBOX_LIMIT),
+          });
           const data = await requestHub(
             config,
             "GET",
-            `/api/channels/${chEnc}/messages?limit=100`
+            `/api/channels/${chEnc}/messages?${query}`
           );
           const allMessages = Array.isArray(data.messages) ? data.messages : [];
-          const userTarget = `user:${identity.user}`;
 
           const matched = allMessages.filter((m) => {
             if (!m || typeof m !== "object") return false;
@@ -586,7 +658,7 @@ export function createMcpHandler(options = {}) {
           return textError(`Unknown tool: ${name}`);
       }
     } catch (err) {
-      return textError(err?.message ?? String(err));
+      return textError(redactSecrets(err?.message ?? String(err), config?.token));
     }
   }
 

@@ -53,16 +53,34 @@ install_mesh_skill() {
 }
 
 register_mcp_json() {
+  # Merge (not replace) the safa-mesh entry so a user's own `env` overrides
+  # survive re-runs, and only touch the file when something actually changes.
+  # ~/.claude.json is 0600 and may be a dotfiles symlink: write through it in
+  # place so its mode, owner and link are kept.
   file="$1"
   cmd="$2"
   mkdir -p "$(dirname "$file")"
   if [ ! -f "$file" ]; then
-    printf '{"mcpServers":{}}\n' > "$file"
+    (umask 077 && printf '{"mcpServers":{}}\n' > "$file")
   fi
-  tmp="$file.safa-mesh.tmp"
-  jq --arg cmd "$cmd" '.mcpServers = (.mcpServers // {}) | .mcpServers["safa-mesh"] = { command: $cmd, args: [] }' "$file" > "$tmp"
-  mv "$tmp" "$file"
-  echo "Registered safa-mesh MCP server in $file"
+  tmp=$(mktemp "${TMPDIR:-/tmp}/safa-mesh-mcp.XXXXXX")
+  if ! jq --arg cmd "$cmd" '.mcpServers = (.mcpServers // {})
+      | .mcpServers["safa-mesh"] = ((.mcpServers["safa-mesh"] // {}) + { command: $cmd, args: [] })' \
+      "$file" > "$tmp"; then
+    rm -f "$tmp"
+    echo "Could not parse $file as JSON: left it unchanged." >&2
+    return 1
+  fi
+  if cmp -s "$tmp" "$file"; then
+    rm -f "$tmp"
+    echo "safa-mesh MCP server already registered in $file"
+    return 0
+  fi
+  cp "$file" "$file.safa-mesh.bak"
+  chmod 600 "$file.safa-mesh.bak"
+  cat "$tmp" > "$file"
+  rm -f "$tmp"
+  echo "Registered safa-mesh MCP server in $file (backup: $file.safa-mesh.bak)"
 }
 
 install_mesh_mcp() {
@@ -72,16 +90,29 @@ install_mesh_mcp() {
   fi
   install_mesh_bins
   mcp_cmd="$bin_dir/safa-mcp"
+  # Grok reads Claude's skills and MCP servers by default, so it needs no entry of its own.
   if [ -d "$HOME/.claude" ] || [ -f "$HOME/.claude.json" ]; then
     register_mcp_json "$HOME/.claude.json" "$mcp_cmd"
   fi
+  # `agy mcp add` is add-or-update, so re-running is safe.
   if command -v agy >/dev/null 2>&1; then
-    agy mcp add --type stdio safa-mesh "$mcp_cmd" >/dev/null 2>&1 && echo "Registered safa-mesh MCP server in Antigravity (agy)" || register_mcp_json "$HOME/.gemini/config/mcp_config.json" "$mcp_cmd"
+    if agy mcp add safa-mesh "$mcp_cmd" >/dev/null 2>&1; then
+      echo "Registered safa-mesh MCP server in Antigravity (agy)"
+    else
+      register_mcp_json "$HOME/.gemini/config/mcp_config.json" "$mcp_cmd"
+    fi
   elif [ -d "$HOME/.gemini" ]; then
     register_mcp_json "$HOME/.gemini/config/mcp_config.json" "$mcp_cmd"
   fi
+  # Codex strips HC_TERMINAL_ID from MCP envs; safa-mcp then finds its terminal by PID.
   if command -v codex >/dev/null 2>&1; then
-    codex mcp add safa-mesh -- "$mcp_cmd" >/dev/null 2>&1 && echo "Registered safa-mesh MCP server in Codex" || true
+    if codex mcp get safa-mesh >/dev/null 2>&1; then
+      echo "safa-mesh MCP server already registered in Codex"
+    elif codex mcp add safa-mesh -- "$mcp_cmd" >/dev/null 2>&1; then
+      echo "Registered safa-mesh MCP server in Codex"
+    else
+      echo "Could not register safa-mesh in Codex; run: codex mcp add safa-mesh -- $mcp_cmd" >&2
+    fi
   fi
 }
 

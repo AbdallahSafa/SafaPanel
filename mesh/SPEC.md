@@ -83,6 +83,8 @@ SafaPanel/
 
 Channel IDs are lowercase slugs: `/^[a-z0-9][a-z0-9_-]{0,47}$/`.
 Agent member key inside a channel: `${owner}/${terminal}` (e.g. `safa/t7`).
+Owner handles are 1-64 chars with no whitespace, `/`, `,` or control characters (`POST /api/presence` rejects others with `400`); terminals are 1-128 chars with no whitespace or `,` (`machine/t7` is allowed; invalid ones are skipped).
+SQLite file DBs run with `busy_timeout=5000` (set before `journal_mode=WAL`), `synchronous=NORMAL`, and `foreign_keys=ON`.
 
 ### Tables
 1. `channels`:
@@ -175,7 +177,7 @@ Error shape: `{ "error": { "code": "...", "message": "..." } }`.
 - `DELETE /api/channels/:id/context/:key` → `{ "ok": true }`, broadcasts `context.deleted`.
 
 ### Messages
-- `GET /api/channels/:id/messages?to=&state=&limit=50` → `{ "messages": [...] }`
+- `GET /api/channels/:id/messages?to=&state=&limit=50` → `{ "messages": [...] }` (newest first; `to` and `state` accept comma-separated lists, at most 32 `to` targets; `limit` max 500)
 - `POST /api/channels/:id/messages` `{ "from_user", "from_agent", "from_name", "to_target", "body", "reply_to"? }` → `201 { "message": ... }`, broadcasts `message.created`.
 - `PATCH /api/channels/:id/messages/:msgId` `{ "state": "delivered" | "read" | "dismissed" }` → `{ "message": ... }`, broadcasts `message.updated`.
 
@@ -200,13 +202,15 @@ Error shape: `{ "error": { "code": "...", "message": "..." } }`.
   - `{ "type": "claim.updated", "channel_id": "...", "claim": {...} }`
   - `{ "type": "claim.deleted", "channel_id": "...", "scope": "..." }`
 - Client may send `{ "type": "ping" }` → server replies `{ "type": "pong", "ts": ... }`.
+- Protocol hardening: unmasked/RSV/oversized frames → close `1002`/`1009`; invalid UTF-8 text → `1007`; close frames with reserved codes (`1004-1006`, `1015`, `<1000`, `1016-2999`) or a non-UTF-8 reason → `1002`. A TCP half-close without a close frame, a missed heartbeat, or more than 8 MiB of unsent frames (a client that stopped reading) terminates the connection.
 
 ---
 
 ## 7. MCP Tools (`mesh/mcp/server.mjs`)
 
-Stdio JSON-RPC 2.0 (newline-delimited JSON, MCP protocol `2024-11-05`).
-NEVER write logs to `stdout` (stderr only).
+Stdio JSON-RPC 2.0 (newline-delimited JSON, MCP protocol `2024-11-05`; also negotiates `2025-03-26` and `2025-06-18`).
+NEVER write logs to `stdout` (stderr only). Tool error text is scrubbed of the bearer token (and `Bearer …` values), and `hubUrl` is shown without credentials or query string.
+The terminal found by the parent-PID walk is cached for the life of the MCP process (Codex starts MCP servers without `HC_TERMINAL_ID`); labels are re-read on every call, so unlinking revokes access immediately.
 
 Identity resolution (`mesh/mcp/identity.mjs`):
 1. Determine `terminal`: `process.env.SAFA_MESH_TERMINAL || process.env.HC_TERMINAL_ID`.
@@ -223,10 +227,10 @@ Identity resolution (`mesh/mcp/identity.mjs`):
 1. `mesh_status` — returns `{ linked: boolean, user, terminal, agentName, role, channels, hubUrl }`.
 2. `mesh_roster` (`{ channel? }`) — lists linked agents in the channel + active claims.
 3. `mesh_context_list` (`{ channel?, tag? }`) — lists shared context keys, titles, tags, pinned, version, updated_by, updated_at.
-4. `mesh_context_read` (`{ key, channel?, include_revisions? }`) — reads full content (and optional revision history) of a context note.
+4. `mesh_context_read` (`{ key, channel?, include_revisions? }`) (keys must match `/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/`, checked before any request so `.`/`..` can never become URL dot-segments) — reads full content (and optional revision history) of a context note.
 5. `mesh_context_write` (`{ key, title?, content, tags?, pinned?, summary?, channel? }`) — creates/updates a shared context note.
 6. `mesh_send` (`{ to, message, reply_to?, channel? }`) — sends a message to `"all"`, `"user:<handle>"`, or `"<owner>/<terminal>"`.
-7. `mesh_inbox` (`{ channel?, include_read?, mark_read? }`) — lists messages addressed to this agent, `user:<me>`, or `all` (excluding self-sent unless requested). If `mark_read: true`, transitions returned `unread`/`delivered` messages addressed to this agent to `read`.
+7. `mesh_inbox` (`{ channel?, include_read?, mark_read?, include_self? }`) — lists messages addressed to this agent, `user:<me>`, or `all` (excluding self-sent unless requested; messages from the same user's other agents ARE included). Filtering happens on the hub (`?to=<me>,user:<me>,all&state=unread,delivered[,read]&limit=100`) so a direct message is never pushed out by unrelated channel traffic. If `mark_read: true`, transitions returned `unread`/`delivered` messages addressed to this agent to `read`.
 8. `mesh_claim` (`{ scope, note?, release?, channel? }`) — sets or releases a soft claim on a file/subsystem scope.
 
 ---

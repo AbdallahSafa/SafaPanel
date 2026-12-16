@@ -303,7 +303,11 @@ export function resolveIdentity(options = {}) {
   const config = options.config ?? loadConfig({ env, exec, platform: options.platform });
   const hcBin = options.hcBin ?? findHcBinary(env);
 
-  let terminal = String(env.SAFA_MESH_TERMINAL || env.HC_TERMINAL_ID || "").trim() || null;
+  // terminalHint: a terminal this process already resolved by PID walk (the
+  // MCP server caches it so later calls skip the walk).
+  let terminal =
+    String(env.SAFA_MESH_TERMINAL || env.HC_TERMINAL_ID || options.terminalHint || "").trim() ||
+    null;
   let details = null;
 
   const hasChannelsOverride =

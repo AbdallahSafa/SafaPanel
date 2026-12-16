@@ -38,8 +38,11 @@ export default class SafaPanel extends View {
     this.load(cx);
     cx.timer.every(REFRESH, (cx) => { if (window()?.visible) this.load(cx); });
     cx.timer.every(TICK, (cx) => {
-      if (window()?.visible) this.tabs[this.tab].tick?.(cx);
-      if (this.tab !== "pair") this.tabs.pair.backgroundTick(cx, false);
+      const visible = Boolean(window()?.visible);
+      if (visible) this.tabs[this.tab].tick?.(cx);
+      // PAIR keeps presence and message polling going whenever its own tick didn't run,
+      // including while the window is hidden on the PAIR tab.
+      if (this.tab !== "pair" || !visible) this.tabs.pair.backgroundTick(cx, false);
     });
     // "safa-panel:usage" in keys.json (or `herdr-app do safa-panel.usage`) shows that tab.
     cx.spawn(async (cx) => {

@@ -648,6 +648,9 @@ export function runInit({
   fs.writeFileSync(configPath, JSON.stringify(nextConfig, null, 2) + '\n', {
     mode: 0o600,
   });
+  // `mode` only applies when the file is created; tighten a pre-existing
+  // world-readable config now that it holds the bearer token.
+  fs.chmodSync(configPath, 0o600);
 
   // Initialize database schema immediately
   const db = openDb(dbPath);
@@ -665,7 +668,8 @@ function printHelp() {
       `  --host <addr>     Bind address (default: ${DEFAULT_HOST}, env: SAFA_HUB_HOST)`,
       `  --port <port>     Bind port (default: ${DEFAULT_PORT}, env: SAFA_HUB_PORT)`,
       `  --db <path>       SQLite database path (default: ~/.config/safa-mesh/hub.db)`,
-      '  --token <secret>  Bearer auth token (env: SAFA_HUB_TOKEN / SAFA_MESH_TOKEN or config.json)',
+      '  --token <secret>  Bearer auth token (env: SAFA_HUB_TOKEN / SAFA_MESH_TOKEN or config.json;',
+      '                    prefer those: command-line arguments are visible to other users via ps)',
       '  --init            Initialize SQLite DB and ~/.config/safa-mesh/config.json with a token',
       '  -h, --help        Show this help message',
       '',

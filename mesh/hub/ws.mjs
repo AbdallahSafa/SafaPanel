@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 export const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 export const DEFAULT_MAX_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB
+export const DEFAULT_MAX_BUFFERED_BYTES = 8 * 1024 * 1024; // 8 MiB of unsent frames per client
 
 export const OPCODE = Object.freeze({
   CONTINUATION: 0x0,
@@ -11,6 +12,18 @@ export const OPCODE = Object.freeze({
   PING: 0x9,
   PONG: 0xa,
 });
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+// RFC 6455 Section 7.4: codes a peer may legitimately send in a close frame.
+// 1004-1006 and 1015 are reserved and MUST NOT appear on the wire.
+export function isValidCloseCode(code) {
+  return (
+    (code >= 1000 && code <= 1003) ||
+    (code >= 1007 && code <= 1014) ||
+    (code >= 3000 && code <= 4999)
+  );
+}
 
 export function timingSafeTokenEqual(expected, provided) {
   if (
@@ -115,6 +128,7 @@ export function attachWebSocketServer(
     token,
     maxPayloadBytes = DEFAULT_MAX_PAYLOAD_BYTES,
     heartbeatIntervalMs = 30000,
+    maxBufferedBytes = DEFAULT_MAX_BUFFERED_BYTES,
     version = '0.1',
     onMessage,
     onConnect,
@@ -156,11 +170,17 @@ export function attachWebSocketServer(
         if (closed || socket.destroyed || !socket.writable) return false;
         try {
           socket.write(frameBuf);
-          return true;
         } catch {
-          cleanup();
+          client.terminate();
           return false;
         }
+        // A client that stops reading would otherwise make every broadcast
+        // grow its unsent queue without bound.
+        if (maxBufferedBytes > 0 && socket.writableLength > maxBufferedBytes) {
+          client.terminate();
+          return false;
+        }
+        return true;
       },
       sendText(text) {
         return client.sendRaw(encodeFrame(OPCODE.TEXT, text, true));
@@ -219,7 +239,13 @@ export function attachWebSocketServer(
 
     function deliverDataMessage(opcode, payloadBuf) {
       if (opcode === OPCODE.TEXT) {
-        const text = payloadBuf.toString('utf8');
+        let text;
+        try {
+          text = utf8Decoder.decode(payloadBuf);
+        } catch {
+          client.close(1007, 'Invalid UTF-8 in text frame');
+          return;
+        }
         try {
           const parsed = JSON.parse(text);
           if (parsed && typeof parsed === 'object' && parsed.type === 'ping') {
@@ -326,6 +352,18 @@ export function attachWebSocketServer(
             return;
           }
           const closeCode = unmasked.length >= 2 ? unmasked.readUInt16BE(0) : 1000;
+          if (unmasked.length >= 2) {
+            let reasonOk = true;
+            try {
+              utf8Decoder.decode(unmasked.subarray(2));
+            } catch {
+              reasonOk = false;
+            }
+            if (!isValidCloseCode(closeCode) || !reasonOk) {
+              client.close(1002, 'Invalid close frame');
+              return;
+            }
+          }
           if (!closeSent && !socket.destroyed && socket.writable) {
             closeSent = true;
             try {
@@ -403,7 +441,9 @@ export function attachWebSocketServer(
     }
 
     socket.on('data', feed);
-    socket.on('end', () => cleanup(1000));
+    // http.Server sockets are allowHalfOpen, so a peer FIN without a close
+    // frame would leave our side open forever: tear it down.
+    socket.on('end', () => client.terminate());
     socket.on('close', () => cleanup(1006));
     socket.on('error', () => cleanup(1006));
 
@@ -411,6 +451,16 @@ export function attachWebSocketServer(
   }
 
   function handleUpgrade(req, socket, head) {
+    // node:http drops its own error listener before emitting 'upgrade'; an
+    // ECONNRESET on an unguarded socket would crash the whole hub.
+    socket.on('error', () => {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    });
+
     let url;
     try {
       url = new URL(req.url || '/', 'http://localhost');

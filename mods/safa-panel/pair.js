@@ -18,8 +18,29 @@ const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const STATUS_COLOR = { working: G.cyan, blocked: G.red, error: G.red, done: G.phosphor, idle: G.dim };
 const ROLE_BY_ID = new Map(ROLES.map(r => [r.id, r]));
 const HUB_SNIPPET = "safa-hub --init && safa-hub";
+// Longest message body typed into a terminal by DELIVER; the agent can read the rest with mesh_inbox.
+const DELIVER_MAX = 8000;
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
+
+// "#a-very-long-channel-name" → "#a-very-long-chan…": pills don't wrap at 380px.
+const short = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+// Partner text is pasted into a local terminal: drop control characters (ESC could end a
+// bracketed paste early and inject keys), keeping newlines and tabs.
+function sanitizeForTerminal(s) {
+  return String(s ?? "")
+    .replace(/\r\n?/g, "\n")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, "");
+}
+
+// Error text shown in the panel must never carry the bearer token.
+function redact(text, ...secrets) {
+  let out = String(text ?? "");
+  for (const s of secrets) if (typeof s === "string" && s.length >= 4) out = out.split(s).join("•••");
+  return out;
+}
 
 function slugify(s) {
   return (s ?? "")
@@ -91,7 +112,7 @@ function fallbackMarkdown(snapshot) {
 export class PairTab {
   constructor() {
     this.url = (localStorage.getItem("mesh.url") || "").replace(/\/+$/, "");
-    this.user = localStorage.getItem("mesh.user") || basename(home()) || "user";
+    this.user = (localStorage.getItem("mesh.user") || basename(home()) || "user").replace(/[\s/,]+/g, "-") || "user";
     this.token = undefined; // undefined: unread, null: none saved, string: loaded
     this.selectedChannel = localStorage.getItem("mesh.channel") || null;
 
@@ -122,6 +143,7 @@ export class PairTab {
     this.composeTarget = "all";
     this.pickingDeliver = null; // msgId when picking which local agent gets a broadcast
     this.confirmDeliver = null; // { msgId, terminal, name, status }
+    this.delivering = new Set(); // msgIds with an `hc send` in flight (it can wait up to 60s on a draft)
     this.expandedCtx = new Set();
     this.editingCtx = null; // null | "__new__" | entry.key
     this.editingCtxPinned = false;
@@ -156,19 +178,49 @@ export class PairTab {
 
   configured() { return Boolean(this.url && this.token); }
 
+  // The snapshot only counts when it belongs to the selected channel: right after a
+  // switch it still holds the previous channel's messages.
+  currentSnapshot() {
+    return this.snapshot && this.snapshot.channel?.id === this.selectedChannel ? this.snapshot : null;
+  }
+
+  // Applies `fn(snapshot) → changed fields` only if the snapshot still holds `channelId`:
+  // an action's await can outlast a channel switch.
+  patchSnapshot(channelId, fn) {
+    const snap = this.snapshot;
+    if (snap?.channel?.id === channelId) this.snapshot = { ...snap, ...fn(snap) };
+  }
+
+  // Whether a message is addressed to this human or their agents (and wasn't written by them).
+  // Covers same-laptop traffic: safa/t10 → safa/t11 or → user:safa needs this human's DELIVER,
+  // while partner-to-partner traffic and our own broadcasts don't.
+  isForMe(m) {
+    if (!m) return false;
+    const to = m.to_target ?? "";
+    const fromMe = m.from_user === this.user;
+    if (fromMe && m.from_agent === "human") return false;
+    if (to === "all") return !fromMe;
+    if (to === `user:${this.user}`) return true;
+    if (to.startsWith(`${this.user}/`)) return to !== m.from_agent;
+    return false;
+  }
+
+  isUnreadForMe(m) { return m?.state === "unread" && this.isForMe(m); }
+
+  unreadIn(ch) {
+    const snap = this.currentSnapshot();
+    if (snap?.channel?.id === ch.id && Array.isArray(snap.messages)) {
+      return snap.messages.filter(m => this.isUnreadForMe(m)).length;
+    }
+    return Number(ch.my_unread ?? ch.unread_count) || 0;
+  }
+
   unreadCount() {
     if (!this.configured()) return 0;
-    let total = 0;
-    for (const ch of this.channels) {
-      if (ch.archived) continue;
-      if (this.snapshot?.channel?.id === ch.id && Array.isArray(this.snapshot.messages)) {
-        total += this.snapshot.messages.filter(m => m.state === "unread" && m.from_user !== this.user).length;
-      } else {
-        total += Number(ch.unread_count) || 0;
-      }
-    }
-    return total;
+    return this.channels.reduce((n, ch) => n + (ch.archived ? 0 : this.unreadIn(ch)), 0);
   }
+
+  redact(text, ...more) { return redact(text, this.token, ...more); }
 
   setFlash(text, cx) {
     this.flash = text;
@@ -325,15 +377,13 @@ export class PairTab {
           for (;;) {
             const frame = await sock.read();
             if (gen !== this.wsGen) break;
+            if (frame == null) break; // peer closed
             let evt = null;
             try { evt = JSON.parse(decodeFrame(frame)); } catch { continue; }
             this.handleWsEvent(evt, cx);
           }
         } catch {
-          if (gen !== this.wsGen) return;
-          this.ws = null;
-          this.conn = this.channels.length || this.snapshot ? "polling" : "offline";
-          cx.notify();
+          // Closed or refused: fall through to the backoff below.
         } finally {
           if (sock) {
             if (this.ws === sock) this.ws = null;
@@ -341,6 +391,9 @@ export class PairTab {
           }
         }
         if (gen !== this.wsGen) return;
+        // Whether it failed or closed cleanly, it is not live while we wait to retry.
+        this.conn = this.channels.length || this.snapshot ? "polling" : "offline";
+        cx.notify();
         await cx.sleep(backoff);
         backoff = Math.min(backoff * 2, 15000);
       }
@@ -349,7 +402,9 @@ export class PairTab {
 
   handleWsEvent(evt, cx) {
     if (!evt || typeof evt !== "object") return;
-    const activeId = this.selectedChannel;
+    // Patch the snapshot only when the event is for the channel it holds.
+    const snap = this.currentSnapshot();
+    const here = Boolean(snap) && evt.channel_id === snap.channel.id;
     switch (evt.type) {
       case "hello":
       case "pong":
@@ -357,53 +412,58 @@ export class PairTab {
       case "channel.updated":
         cx.spawn(async (cx) => { await this.refreshAll(cx); });
         return;
-      case "presence":
+      case "presence": {
+        const activeId = this.selectedChannel;
         cx.spawn(async (cx) => {
-          await this.fetchChannels();
-          if (activeId && (!evt.channel_ids || evt.channel_ids.includes(activeId))) {
-            await this.fetchSnapshot(activeId);
-          }
+          try {
+            await this.fetchChannels();
+            if (activeId && (!evt.channel_ids || evt.channel_ids.includes(activeId))) {
+              await this.fetchSnapshot(activeId);
+            }
+          } catch { /* the next poll or event retries */ }
           cx.notify();
         });
         return;
+      }
       case "context.updated":
-        if (evt.channel_id === activeId && this.snapshot && evt.entry) {
-          const rest = (this.snapshot.context ?? []).filter(e => e.key !== evt.entry.key);
-          this.snapshot = { ...this.snapshot, context: [evt.entry, ...rest] };
+        if (here && evt.entry) {
+          const rest = (snap.context ?? []).filter(e => e.key !== evt.entry.key);
+          this.snapshot = { ...snap, context: [evt.entry, ...rest] };
           cx.notify();
         }
         return;
       case "context.deleted":
-        if (evt.channel_id === activeId && this.snapshot) {
-          this.snapshot = { ...this.snapshot, context: (this.snapshot.context ?? []).filter(e => e.key !== evt.key) };
+        if (here) {
+          this.snapshot = { ...snap, context: (snap.context ?? []).filter(e => e.key !== evt.key) };
           cx.notify();
         }
         return;
       case "claim.updated":
-        if (evt.channel_id === activeId && this.snapshot && evt.claim) {
-          const rest = (this.snapshot.claims ?? []).filter(c => c.scope !== evt.claim.scope);
-          this.snapshot = { ...this.snapshot, claims: [evt.claim, ...rest] };
+        if (here && evt.claim) {
+          const rest = (snap.claims ?? []).filter(c => c.scope !== evt.claim.scope);
+          this.snapshot = { ...snap, claims: [evt.claim, ...rest] };
           cx.notify();
         }
         return;
       case "claim.deleted":
-        if (evt.channel_id === activeId && this.snapshot) {
-          this.snapshot = { ...this.snapshot, claims: (this.snapshot.claims ?? []).filter(c => c.scope !== evt.scope) };
+        if (here) {
+          this.snapshot = { ...snap, claims: (snap.claims ?? []).filter(c => c.scope !== evt.scope) };
           cx.notify();
         }
         return;
       case "message.created": {
         const msg = evt.message;
-        if (evt.channel_id === activeId && this.snapshot && msg) {
-          const exists = (this.snapshot.messages ?? []).some(m => m.id === msg.id);
-          if (!exists) this.snapshot = { ...this.snapshot, messages: [msg, ...(this.snapshot.messages ?? [])] };
+        if (!msg) return;
+        if (here && !(snap.messages ?? []).some(m => m.id === msg.id)) {
+          this.snapshot = { ...snap, messages: [msg, ...(snap.messages ?? [])] };
         }
-        if (msg && msg.from_user !== this.user && !checking()) {
+        if (this.isForMe(msg) && !checking()) {
           const ch = this.channels.find(c => c.id === evt.channel_id);
-          if (ch && evt.channel_id !== activeId) ch.unread_count = (Number(ch.unread_count) || 0) + 1;
+          if (ch && !here) ch.my_unread = (Number(ch.my_unread ?? ch.unread_count) || 0) + 1;
           const body = msg.body?.length > 140 ? `${msg.body.slice(0, 139)}…` : (msg.body ?? "");
+          const to = msg.to_target && msg.to_target !== "all" ? ` → ${msg.to_target}` : "";
           notify({
-            title: `#${evt.channel_id} · ${msg.from_name || msg.from_user}`,
+            title: `#${evt.channel_id} · ${msg.from_name || msg.from_user}${to}`,
             body,
             level: "info",
             action: { name: "safa-panel.pair" },
@@ -414,13 +474,13 @@ export class PairTab {
       }
       case "message.updated": {
         const msg = evt.message;
-        if (evt.channel_id === activeId && this.snapshot && msg) {
-          this.snapshot = {
-            ...this.snapshot,
-            messages: (this.snapshot.messages ?? []).map(m => m.id === msg.id ? msg : m),
-          };
+        if (here && msg) {
+          this.snapshot = { ...snap, messages: (snap.messages ?? []).map(m => m.id === msg.id ? msg : m) };
         }
-        cx.spawn(async (cx) => { await this.fetchChannels(); cx.notify(); });
+        cx.spawn(async (cx) => {
+          try { await this.fetchChannels(); } catch { /* keep the last counts */ }
+          cx.notify();
+        });
         return;
       }
       default:
@@ -431,8 +491,19 @@ export class PairTab {
   async fetchChannels() {
     if (checking() || !this.configured()) return false;
     const res = await this.api("GET", `/api/channels?include_archived=${this.showArchived ? 1 : 0}`);
-    if (!res) return false;
-    this.channels = res.channels ?? [];
+    if (!res || !this.configured()) return false;
+    const channels = res.channels ?? [];
+    // The hub's unread_count is every unread message, our own and partner-to-partner ones
+    // included; recount the channels we aren't looking at with the same rule as the inbox.
+    await Promise.all(channels.map(async (ch) => {
+      if (ch.archived || !(Number(ch.unread_count) > 0) || ch.id === this.selectedChannel) return;
+      try {
+        const r = await this.api("GET", `/api/channels/${encodeURIComponent(ch.id)}/messages?state=unread&limit=100`);
+        if (Array.isArray(r?.messages)) ch.my_unread = r.messages.filter(m => this.isUnreadForMe(m)).length;
+      } catch { /* fall back to the hub's count */ }
+    }));
+    if (!this.configured()) return false;
+    this.channels = channels;
     this.publishKnownChannels();
     // Keep selectedChannel valid if available.
     if (this.channels.length) {
@@ -451,7 +522,7 @@ export class PairTab {
   async fetchSnapshot(channelId = this.selectedChannel) {
     if (checking() || !this.configured() || !channelId) return false;
     const snap = await this.api("GET", `/api/channels/${encodeURIComponent(channelId)}/snapshot`);
-    if (snap && channelId === this.selectedChannel) this.snapshot = snap;
+    if (snap && channelId === this.selectedChannel && this.configured()) this.snapshot = snap;
     return Boolean(snap);
   }
 
@@ -462,13 +533,15 @@ export class PairTab {
     try {
       await this.fetchChannels();
       if (this.selectedChannel) await this.fetchSnapshot(this.selectedChannel);
-      this.error = null;
+      // Clear only what a refresh reported: a failed DELIVER stays until the next action.
+      if (this.refreshFailed) { this.error = null; this.refreshFailed = false; }
       if (this.conn === "offline" || this.conn === "disconnected") this.conn = "polling";
     } catch (e) {
+      this.refreshFailed = true;
       if (e.status === 401) {
         this.error = "Hub rejected token (401). Open ⚙ to update your token.";
       } else {
-        this.error = `Hub unreachable (${e.message}).`;
+        this.error = `Hub unreachable (${this.redact(e.message)}).`;
       }
       if (this.conn !== "live") this.conn = "offline";
     } finally {
@@ -539,6 +612,11 @@ export class PairTab {
       cx.notify();
       return;
     }
+    if (/[\s/,]/.test(user)) {
+      this.configError = "Handle cannot contain spaces, '/' or ','.";
+      cx.notify();
+      return;
+    }
     if (!token) {
       this.configError = "Enter the hub bearer token.";
       cx.notify();
@@ -588,7 +666,7 @@ export class PairTab {
       } catch (e) {
         this.configError = e.status === 401
           ? "Hub rejected token (401 Unauthorized)."
-          : `Couldn't connect: ${e.message}`;
+          : `Couldn't connect: ${this.redact(e.message, token)}`;
       } finally {
         this.busy = false;
         cx.notify();
@@ -599,16 +677,20 @@ export class PairTab {
   forgetToken(cx) {
     if (checking()) return;
     this.close();
+    // Drop it now so no in-flight refresh repopulates the view with the old token.
+    this.token = null;
+    this.channels = [];
+    this.snapshot = null;
+    this.selectedChannel = null;
+    this.showSettings = false;
+    this.error = null;
+    this.configError = null;
+    this.publishKnownChannels();
+    cx.notify();
     cx.spawn(async (cx) => {
-      await exec("security", ["delete-generic-password", ...KEYCHAIN_ARGS]).catch(() => null);
-      this.token = null;
-      this.channels = [];
-      this.snapshot = null;
-      this.selectedChannel = null;
-      this.showSettings = false;
-      this.error = null;
-      this.configError = null;
-      this.publishKnownChannels();
+      const r = await exec("security", ["delete-generic-password", ...KEYCHAIN_ARGS]).catch(e => ({ code: -1, stderr: String(e) }));
+      // 44: nothing was saved, which is fine.
+      if (r.code !== 0 && r.code !== 44) this.configError = `Keychain: ${r.stderr?.trim() || `exit ${r.code}`}`;
       cx.notify();
     });
   }
@@ -619,6 +701,7 @@ export class PairTab {
     if (checking()) return;
     this.selectedChannel = id;
     localStorage.setItem("mesh.channel", id);
+    if (this.snapshot?.channel?.id !== id) this.snapshot = null;
     this.replyingTo = null;
     this.pickingDeliver = null;
     this.confirmDeliver = null;
@@ -632,7 +715,7 @@ export class PairTab {
         await this.fetchSnapshot(id);
         this.error = null;
       } catch (e) {
-        this.error = `Couldn't load #${id}: ${e.message}`;
+        this.error = `Couldn't load #${id}: ${this.redact(e.message)}`;
       }
       cx.notify();
     });
@@ -660,7 +743,7 @@ export class PairTab {
         this.selectChannel(createdId, cx);
         this.setFlash(`Created #${createdId}`, cx);
       } catch (e) {
-        this.error = `Couldn't create channel: ${e.message}`;
+        this.error = `Couldn't create channel: ${this.redact(e.message)}`;
         cx.notify();
       }
     });
@@ -677,7 +760,7 @@ export class PairTab {
         if (this.selectedChannel) await this.fetchSnapshot(this.selectedChannel);
         this.setFlash(nextArchived ? `Archived #${ch.id}` : `Restored #${ch.id}`, cx);
       } catch (e) {
-        this.error = `Couldn't update #${ch.id}: ${e.message}`;
+        this.error = `Couldn't update #${ch.id}: ${this.redact(e.message)}`;
         cx.notify();
       }
     });
@@ -685,31 +768,49 @@ export class PairTab {
 
   // --- Inbox actions ---
 
-  localAgentsInChannel() {
-    if (!this.selectedChannel) return [];
+  localAgentsInChannel(channelId = this.selectedChannel) {
+    if (!channelId) return [];
     const live = terminals().filter(t => t.state === "live");
-    return live.filter(t => parseChannels(t.labels?.[MESH_LABEL]).includes(this.selectedChannel)).map(t => ({
+    return live.filter(t => parseChannels(t.labels?.[MESH_LABEL]).includes(channelId)).map(t => ({
       terminal: t.address,
       name: t.name || clean(t.title) || t.template || t.address,
       status: t.status ?? "idle",
     }));
   }
 
+  // Which local terminal(s) DELIVER can type this message into; never back into its sender.
   deliverTargetFor(msg) {
     const prefix = `${this.user}/`;
-    if (msg.to_target?.startsWith(prefix)) {
-      return { kind: "direct", terminal: msg.to_target.slice(prefix.length) };
+    const to = msg.to_target ?? "";
+    const sender = msg.from_user === this.user && msg.from_agent?.startsWith(prefix)
+      ? msg.from_agent.slice(prefix.length)
+      : null;
+    if (to.startsWith(prefix)) {
+      const terminal = to.slice(prefix.length);
+      return terminal && terminal !== sender ? { kind: "direct", terminal } : null;
     }
-    if (msg.to_target === "all" || msg.to_target === `user:${this.user}`) {
-      const local = this.localAgentsInChannel();
+    if (to === "all" || to === `user:${this.user}`) {
+      const local = this.localAgentsInChannel(msg.channel_id || this.selectedChannel).filter(a => a.terminal !== sender);
       if (local.length === 1) return { kind: "direct", terminal: local[0].terminal };
       if (local.length > 1) return { kind: "pick", local };
     }
     return null;
   }
 
+  // What the agent sees: who sent it, where from, and how to answer with its own MCP tools.
+  deliveryText(msg, chId) {
+    const from = msg.from_name || msg.from_user || "unknown";
+    const replyTo = msg.from_agent && msg.from_agent !== "human" ? msg.from_agent : `user:${msg.from_user}`;
+    const line = (s) => sanitizeForTerminal(s).replace(/\s+/g, " ").trim();
+    let body = sanitizeForTerminal(msg.body).trim();
+    if (body.length > DELIVER_MAX) body = `${body.slice(0, DELIVER_MAX)}… [truncated: read msg ${msg.id} with mesh_inbox]`;
+    const head = line(`[Safa Mesh #${chId}] ${from} (${msg.from_agent || "?"}) → ${msg.to_target || "all"} [msg:${msg.id}]`);
+    const hint = line(`(Reply with mesh_send to "${replyTo}", reply_to "${msg.id}".)`);
+    return `${head}:\n${body}\n${hint}`;
+  }
+
   requestDeliver(msg, terminal, force, cx) {
-    if (checking()) return;
+    if (checking() || this.delivering.has(msg.id)) return;
     const live = terminals().find(t => t.state === "live" && t.address === terminal);
     if (!live) {
       this.error = `Terminal ${terminal} is not running locally.`;
@@ -718,9 +819,19 @@ export class PairTab {
       cx.notify();
       return;
     }
-    const status = live.status ?? "idle";
     const name = live.name || clean(live.title) || live.address;
-    if (!force && (status === "working" || status === "blocked")) {
+    // Partner text must only ever reach an agent's prompt, never a plain shell.
+    if (!live.program?.agent && !live.status) {
+      this.error = `${name} (${terminal}) isn't an agent terminal; not delivering.`;
+      this.confirmDeliver = null;
+      this.pickingDeliver = null;
+      cx.notify();
+      return;
+    }
+    const status = live.status ?? "idle";
+    // Blocked means it waits on a person (permission or a question): typing now could answer
+    // that dialog, so it is never forced. Working only gets a confirm; the agent queues it.
+    if (status === "blocked" || (!force && status === "working")) {
       this.confirmDeliver = { msgId: msg.id, terminal, name, status };
       this.pickingDeliver = null;
       cx.notify();
@@ -728,28 +839,29 @@ export class PairTab {
     }
     this.confirmDeliver = null;
     this.pickingDeliver = null;
-    const chId = this.selectedChannel;
-    const payload = `[Safa Mesh #${chId}] From ${msg.from_name || msg.from_user} (${msg.from_agent}) [msg:${msg.id}]: ${msg.body}`;
+    const chId = msg.channel_id || this.selectedChannel;
+    const text = this.deliveryText(msg, chId);
+    this.delivering.add(msg.id);
+    cx.notify();
     cx.spawn(async (cx) => {
-      const args = status === "blocked" && force ? ["send", "--force", terminal, payload] : ["send", terminal, payload];
-      const r = await hc(args).catch(e => ({ code: 1, stderr: String(e) }));
-      if (r.code !== 0) {
-        this.error = `hc send ${terminal} failed: ${hcError(r)}`;
-        cx.notify();
-        return;
-      }
       try {
-        await this.api("PATCH", `/api/channels/${encodeURIComponent(chId)}/messages/${encodeURIComponent(msg.id)}`, { state: "delivered" });
-        if (this.snapshot?.messages) {
-          this.snapshot = {
-            ...this.snapshot,
-            messages: this.snapshot.messages.map(m => m.id === msg.id ? { ...m, state: "delivered" } : m),
-          };
+        const r = await hc(["send", "--", terminal, text]).catch(e => ({ code: 1, stderr: String(e) }));
+        if (r.code !== 0) {
+          this.error = `hc send ${terminal} failed: ${hcError(r)}`;
+          return;
         }
-        this.error = null;
-        this.setFlash(`Delivered to ${name} (${terminal})`, cx);
-      } catch (e) {
-        this.error = `Delivered locally, but failed to update Hub: ${e.message}`;
+        try {
+          await this.api("PATCH", `/api/channels/${encodeURIComponent(chId)}/messages/${encodeURIComponent(msg.id)}`, { state: "delivered" });
+          this.patchSnapshot(chId, snap => ({
+            messages: (snap.messages ?? []).map(m => m.id === msg.id ? { ...m, state: "delivered" } : m),
+          }));
+          this.error = null;
+          this.setFlash(`Delivered to ${name} (${terminal})`, cx);
+        } catch (e) {
+          this.error = `Delivered locally, but failed to update Hub: ${this.redact(e.message)}`;
+        }
+      } finally {
+        this.delivering.delete(msg.id);
         cx.notify();
       }
     });
@@ -757,20 +869,17 @@ export class PairTab {
 
   setMessageState(msg, state, cx) {
     if (checking() || !this.selectedChannel) return;
-    const chId = this.selectedChannel;
+    const chId = msg.channel_id || this.selectedChannel;
     cx.spawn(async (cx) => {
       try {
         await this.api("PATCH", `/api/channels/${encodeURIComponent(chId)}/messages/${encodeURIComponent(msg.id)}`, { state });
-        if (this.snapshot?.messages) {
-          this.snapshot = {
-            ...this.snapshot,
-            messages: this.snapshot.messages.map(m => m.id === msg.id ? { ...m, state } : m),
-          };
-        }
+        this.patchSnapshot(chId, snap => ({
+          messages: (snap.messages ?? []).map(m => m.id === msg.id ? { ...m, state } : m),
+        }));
         await this.fetchChannels();
         cx.notify();
       } catch (e) {
-        this.error = `Couldn't update message: ${e.message}`;
+        this.error = `Couldn't update message: ${this.redact(e.message)}`;
         cx.notify();
       }
     });
@@ -780,12 +889,12 @@ export class PairTab {
     if (checking() || !this.selectedChannel || !this.replyingTo) return;
     const body = this.replyInput.value().trim();
     if (!body) return;
-    const orig = this.snapshot?.messages?.find(m => m.id === this.replyingTo);
+    const orig = this.currentSnapshot()?.messages?.find(m => m.id === this.replyingTo);
     if (!orig) { this.replyingTo = null; cx.notify(); return; }
     const toTarget = orig.from_agent && orig.from_agent !== "human"
       ? orig.from_agent
       : `user:${orig.from_user}`;
-    const chId = this.selectedChannel;
+    const chId = orig.channel_id || this.selectedChannel;
     cx.spawn(async (cx) => {
       try {
         const res = await this.api("POST", `/api/channels/${encodeURIComponent(chId)}/messages`, {
@@ -796,27 +905,30 @@ export class PairTab {
           body,
           reply_to: orig.id,
         });
-        if (orig.state === "unread" && orig.from_user !== this.user) {
+        if (this.isUnreadForMe(orig)) {
           await this.api("PATCH", `/api/channels/${encodeURIComponent(chId)}/messages/${encodeURIComponent(orig.id)}`, { state: "read" }).catch(() => null);
         }
         this.replyInput.set_value("");
         this.replyingTo = null;
-        if (res?.message && this.snapshot?.messages && !this.snapshot.messages.some(m => m.id === res.message.id)) {
-          this.snapshot = {
-            ...this.snapshot,
-            messages: [
-              res.message,
-              ...this.snapshot.messages.map(m => (m.id === orig.id && m.state === "unread" && m.from_user !== this.user) ? { ...m, state: "read" } : m),
-            ],
-          };
-        }
+        // The WS echo of the reply may already be in; the original still needs marking read.
+        this.patchSnapshot(chId, snap => {
+          const list = (snap.messages ?? []).map(m => (m.id === orig.id && this.isUnreadForMe(m)) ? { ...m, state: "read" } : m);
+          const add = res?.message && !list.some(m => m.id === res.message.id) ? [res.message] : [];
+          return { messages: [...add, ...list] };
+        });
         this.error = null;
         this.setFlash(`Replied to ${toTarget}`, cx);
       } catch (e) {
-        this.error = `Reply failed: ${e.message}`;
+        this.error = `Reply failed: ${this.redact(e.message)}`;
         cx.notify();
       }
     });
+  }
+
+  // A compose target picked from the roster can leave the channel (unlinked, gone offline).
+  composeTargetValid() {
+    const t = this.composeTarget;
+    return t === "all" || (this.currentSnapshot()?.members ?? []).some(m => m.member_id === t);
   }
 
   sendCompose(cx) {
@@ -824,7 +936,7 @@ export class PairTab {
     const body = this.composeInput.value().trim();
     if (!body) return;
     const chId = this.selectedChannel;
-    const target = this.composeTarget || "all";
+    const target = this.composeTargetValid() ? this.composeTarget : "all";
     cx.spawn(async (cx) => {
       try {
         const res = await this.api("POST", `/api/channels/${encodeURIComponent(chId)}/messages`, {
@@ -835,13 +947,13 @@ export class PairTab {
           body,
         });
         this.composeInput.set_value("");
-        if (res?.message && this.snapshot?.messages && !this.snapshot.messages.some(m => m.id === res.message.id)) {
-          this.snapshot = { ...this.snapshot, messages: [res.message, ...this.snapshot.messages] };
-        }
+        this.patchSnapshot(chId, snap => (res?.message && !(snap.messages ?? []).some(m => m.id === res.message.id)
+          ? { messages: [res.message, ...(snap.messages ?? [])] }
+          : {}));
         this.error = null;
         cx.notify();
       } catch (e) {
-        this.error = `Send failed: ${e.message}`;
+        this.error = `Send failed: ${this.redact(e.message)}`;
         cx.notify();
       }
     });
@@ -892,6 +1004,11 @@ export class PairTab {
       cx.notify();
       return;
     }
+    if (isNew && (this.currentSnapshot()?.context ?? []).some(e => e.key === key)) {
+      this.error = `A note "${key}" already exists — open it and EDIT, or pick another key.`;
+      cx.notify();
+      return;
+    }
     const chId = this.selectedChannel;
     cx.spawn(async (cx) => {
       try {
@@ -904,24 +1021,26 @@ export class PairTab {
         });
         this.editingCtx = null;
         this.expandedCtx.add(key);
-        if (res?.entry && this.snapshot) {
-          const rest = (this.snapshot.context ?? []).filter(e => e.key !== res.entry.key);
-          this.snapshot = { ...this.snapshot, context: [res.entry, ...rest] };
+        if (res?.entry) {
+          this.patchSnapshot(chId, snap => ({ context: [res.entry, ...(snap.context ?? []).filter(e => e.key !== res.entry.key)] }));
         } else {
           await this.fetchSnapshot(chId);
         }
         this.error = null;
         this.setFlash(`Saved note "${title || key}"`, cx);
       } catch (e) {
-        this.error = `Couldn't save context: ${e.message}`;
+        this.error = `Couldn't save context: ${this.redact(e.message)}`;
         cx.notify();
       }
     });
   }
 
-  togglePinContext(entry, cx) {
+  togglePinContext(shown, cx) {
     if (checking() || !this.selectedChannel) return;
     const chId = this.selectedChannel;
+    // Pinning re-sends the content: take the latest copy (kept fresh by WS), not the one
+    // this row was drawn with, so a partner's newer edit isn't reverted.
+    const entry = this.currentSnapshot()?.context?.find(e => e.key === shown.key) ?? shown;
     const nextPinned = !entry.pinned;
     cx.spawn(async (cx) => {
       try {
@@ -932,15 +1051,12 @@ export class PairTab {
           pinned: nextPinned,
           updated_by: `${this.user} (human)`,
         });
-        if (res?.entry && this.snapshot) {
-          this.snapshot = {
-            ...this.snapshot,
-            context: (this.snapshot.context ?? []).map(e => e.key === entry.key ? res.entry : e),
-          };
+        if (res?.entry) {
+          this.patchSnapshot(chId, snap => ({ context: (snap.context ?? []).map(e => e.key === entry.key ? res.entry : e) }));
         }
         cx.notify();
       } catch (e) {
-        this.error = `Couldn't ${nextPinned ? "pin" : "unpin"} note: ${e.message}`;
+        this.error = `Couldn't ${nextPinned ? "pin" : "unpin"} note: ${this.redact(e.message)}`;
         cx.notify();
       }
     });
@@ -955,12 +1071,10 @@ export class PairTab {
         await this.api("DELETE", `/api/channels/${encodeURIComponent(chId)}/context/${encodeURIComponent(key)}`);
         this.expandedCtx.delete(key);
         if (this.editingCtx === key) this.editingCtx = null;
-        if (this.snapshot) {
-          this.snapshot = { ...this.snapshot, context: (this.snapshot.context ?? []).filter(e => e.key !== key) };
-        }
+        this.patchSnapshot(chId, snap => ({ context: (snap.context ?? []).filter(e => e.key !== key) }));
         this.setFlash(`Deleted "${key}"`, cx);
       } catch (e) {
-        this.error = `Couldn't delete "${key}": ${e.message}`;
+        this.error = `Couldn't delete "${key}": ${this.redact(e.message)}`;
         cx.notify();
       }
     });
@@ -1063,12 +1177,11 @@ export class PairTab {
       .child(h_flex().flex_wrap().items_center().gap(5)
         .children(this.channels.map(ch => {
           const isSel = ch.id === this.selectedChannel;
-          const unread = isSel && this.snapshot?.messages
-            ? this.snapshot.messages.filter(m => m.state === "unread" && m.from_user !== this.user).length
-            : (Number(ch.unread_count) || 0);
-          const label = unread > 0 ? `#${ch.id} · ${unread}` : `#${ch.id}`;
+          const unread = this.unreadIn(ch);
+          const name = `#${short(ch.id, 22)}`;
+          const label = unread > 0 ? `${name} · ${unread > 99 ? "99+" : unread}` : name;
           const color = ch.archived ? G.dim : (unread > 0 && !isSel ? G.amber : G.cyan);
-          const tip = [ch.title, ch.description, `${ch.member_count ?? 0} agents · ${ch.context_count ?? 0} notes`, ch.archived ? "(archived)" : ""]
+          const tip = [`#${ch.id}`, ch.title, ch.description, `${ch.member_count ?? 0} agents · ${ch.context_count ?? 0} notes`, ch.archived ? "(archived)" : ""]
             .filter(Boolean).join(" — ");
           return pill(`ch-${ch.id}`, label, color, isSel)
             .tooltip(tip)
@@ -1145,10 +1258,10 @@ export class PairTab {
           .child(div().flex_1().min_w_0().truncate().text_size(12).text_color(G.ink).child(m.name || m.terminal))
           .child(div().flex_none().px(5).py(1).rounded_full().border_1().border_color(role.color).bg(`${role.color}20`)
             .font_family(MONO).text_size(9).text_color(role.color).child(role.short))
-          .child(mono(isMine ? `you/${m.terminal}` : `@${m.owner}`, isMine ? G.phosphor : G.violet, 9.5)))
+          .child(mono(isMine ? `you/${short(m.terminal, 14)}` : `@${short(m.owner, 14)}`, isMine ? G.phosphor : G.violet, 9.5).flex_none()))
         .child(h_flex().flex_wrap().items_center().gap(6).pl(14)
           .child(mono(`${m.status || "idle"}${seenAge}`, statusColor, 9.5))
-          .when(Boolean(m.branch), el => el.child(mono(`⎇ ${m.branch}`, G.cyan, 9.5)))
+          .when(Boolean(m.branch), el => el.child(mono(`⎇ ${short(m.branch, 28)}`, G.cyan, 9.5)))
           .when(Boolean(m.doing), el => el.child(div().flex_1().min_w_0().truncate().text_size(10.5).text_color(G.muted).child(m.doing))))
         .when(agentClaims.length > 0, el => el.child(h_flex().flex_wrap().gap(4).pl(14)
           .children(agentClaims.map((c, idx) => div().id(`clm-${m.member_id}-${idx}`).px(6).py(1).rounded_full().bg(`${G.amber}1f`).border_1().border_color(`${G.amber}66`)
@@ -1174,17 +1287,24 @@ export class PairTab {
 
   renderInboxCard() {
     const allMsgs = [...(this.snapshot?.messages ?? [])].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
-    const unread = allMsgs.filter(m => m.state === "unread" && m.from_user !== this.user).length;
+    const unread = allMsgs.filter(m => this.isUnreadForMe(m)).length;
     const shown = this.showAllMessages ? allMsgs : allMsgs.filter(m => m.state !== "dismissed");
     const members = this.snapshot?.members ?? [];
 
     const renderMsg = (m) => {
-      const isIncomingUnread = m.state === "unread" && m.from_user !== this.user;
+      const isIncomingUnread = this.isUnreadForMe(m);
       const isHuman = m.from_agent === "human";
       const deliver = m.state !== "dismissed" ? this.deliverTargetFor(m) : null;
       const isConfirm = this.confirmDeliver?.msgId === m.id;
       const isPicking = this.pickingDeliver === m.id;
       const isReplying = this.replyingTo === m.id;
+      const isSending = this.delivering.has(m.id);
+      // Read at draw time: handlers below may run after confirmDeliver was cleared.
+      const conf = isConfirm ? this.confirmDeliver : null;
+      const blocked = conf?.status === "blocked";
+      const deliverLabel = isSending ? "DELIVERING…"
+        : deliver?.kind === "direct" ? `${m.state === "delivered" ? "REDELIVER" : "DELIVER"} → ${short(deliver.terminal, 14)}`
+          : "DELIVER ▾";
       const stateTag = m.state === "delivered" ? ["DELIVERED", G.cyan]
         : m.state === "read" ? ["READ", G.dim]
           : m.state === "dismissed" ? ["DISMISSED", G.dim]
@@ -1203,10 +1323,11 @@ export class PairTab {
         .child(div().text_size(11.5).text_color(m.state === "dismissed" ? G.dim : G.ink).child(m.body ?? ""))
         .child(h_flex().flex_wrap().gap(5)
           .when(Boolean(deliver), el => el.child(
-            pill(`msg-del-${m.id}`, deliver.kind === "direct" ? `DELIVER → ${deliver.terminal}` : "DELIVER ▾", G.phosphor, isPicking || isConfirm)
+            pill(`msg-del-${m.id}`, deliverLabel, G.phosphor, isPicking || isConfirm || isSending)
               .text_size(9.5).px(7)
-              .tooltip("Send into local agent terminal via hc send")
+              .tooltip(m.state === "delivered" ? "Already delivered — send it into the agent's terminal again" : "Type into your local agent's terminal (hc send)")
               .on_click((_e, cx) => {
+                if (this.delivering.has(m.id)) return;
                 if (deliver.kind === "direct") this.requestDeliver(m, deliver.terminal, false, cx);
                 else { this.pickingDeliver = isPicking ? null : m.id; this.confirmDeliver = null; cx.notify(); }
               })))
@@ -1223,14 +1344,18 @@ export class PairTab {
               .on_click((_e, cx) => this.setMessageState(m, "dismissed", cx)))))
         .when(isPicking && deliver?.kind === "pick", el => el.child(h_flex().flex_wrap().items_center().gap(5).pt(2)
           .child(mono("to:", G.dim, 9.5))
-          .children(deliver.local.map(a => pill(`msg-pick-${m.id}-${a.terminal}`, `${a.name} (${a.terminal})`, G.phosphor, false)
-            .text_size(9.5).px(7)
+          .children(deliver.local.map(a => pill(`msg-pick-${m.id}-${a.terminal}`, `${short(a.name, 18)} (${a.terminal})`, G.phosphor, false)
+            .text_size(9.5).px(7).tooltip(`${a.name} · ${a.status}`)
             .on_click((_e, cx) => this.requestDeliver(m, a.terminal, false, cx))))))
         .when(isConfirm, el => el.child(v_flex().gap(5).p(7).rounded(10).bg(`${G.amber}1a`).border_1().border_color(`${G.amber}70`)
-          .child(mono(`${this.confirmDeliver.name} (${this.confirmDeliver.terminal}) is ${this.confirmDeliver.status}.`, G.amber, 10))
-          .child(h_flex().gap(5)
-            .child(pill(`msg-force-${m.id}`, "DELIVER ANYWAY", G.amber, true).text_size(9.5).px(7)
-              .on_click((_e, cx) => this.requestDeliver(m, this.confirmDeliver.terminal, true, cx)))
+          .child(div().text_size(10.5).text_color(G.amber).child(blocked
+            ? `${conf.name} (${conf.terminal}) is blocked waiting on you. Answer its prompt first — typing now could answer it.`
+            : `${conf.name} (${conf.terminal}) is mid-turn; delivering types it into its prompt now.`))
+          .child(h_flex().flex_wrap().gap(5)
+            .when(blocked, e => e.child(pill(`msg-focus-${m.id}`, "FOCUS", G.amber, true).text_size(9.5).px(7)
+              .on_click((_e, cx) => { run("agent.focus", { terminal: conf.terminal }); this.confirmDeliver = null; cx.notify(); })))
+            .when(!blocked, e => e.child(pill(`msg-force-${m.id}`, "DELIVER ANYWAY", G.amber, true).text_size(9.5).px(7)
+              .on_click((_e, cx) => this.requestDeliver(m, conf.terminal, true, cx))))
             .child(pill(`msg-fcan-${m.id}`, "CANCEL", G.muted, false).text_size(9.5).px(7)
               .on_click((_e, cx) => { this.confirmDeliver = null; cx.notify(); })))))
         .when(isReplying, el => el.child(v_flex().gap(5).pt(2)
@@ -1243,7 +1368,8 @@ export class PairTab {
     };
 
     // Compose targets: ALL + unique members
-    const targets = [["all", "ALL"], ...members.map(m => [m.member_id, m.owner === this.user ? `you/${m.terminal}` : `${m.owner}/${m.name}`])];
+    const targets = [["all", "ALL"], ...members.map(m => [m.member_id, short(m.owner === this.user ? `you/${m.terminal}` : `${m.owner}/${m.name || m.terminal}`, 20)])];
+    const composeTo = this.composeTargetValid() ? this.composeTarget : "all";
 
     return card()
       .child(heading("Inbox", h_flex().items_center().gap(6)
@@ -1258,7 +1384,7 @@ export class PairTab {
         .child(h_flex().flex_wrap().items_center().gap(4)
           .child(mono("TO", G.dim, 9.5))
           .children(targets.map(([val, label]) =>
-            pill(`cmp-to-${val}`, label, G.cyan, this.composeTarget === val).text_size(9).px(6)
+            pill(`cmp-to-${val}`, label, G.cyan, composeTo === val).text_size(9).px(6).tooltip(val)
               .on_click((_e, cx) => { this.composeTarget = val; cx.notify(); }))))
         .child(h_flex().items_center().gap(6)
           .child(div().flex_1().min_w_0().child(field(this.composeInput, 28)))
@@ -1363,8 +1489,9 @@ export class PairTab {
       .when(this.showSettings, el => el.child(this.renderSetupCard()))
       .child(this.renderChannelBar())
       .when(!this.selectedChannel, el => el.child(empty("no channels yet — click + NEW to create one")))
-      .when(Boolean(this.selectedChannel) && !this.snapshot, el => el.child(empty("loading channel…")))
-      .when(Boolean(this.selectedChannel) && Boolean(this.snapshot), el => el
+      // The cards below read this.snapshot, which is only drawn once it is the selected channel's.
+      .when(Boolean(this.selectedChannel) && !this.currentSnapshot(), el => el.child(empty("loading channel…")))
+      .when(Boolean(this.currentSnapshot()), el => el
         .child(this.renderRosterCard())
         .child(this.renderInboxCard())
         .child(this.renderContextCard()));

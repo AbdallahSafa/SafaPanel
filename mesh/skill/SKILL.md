@@ -34,7 +34,7 @@ Safa Mesh connects explicitly linked Herdr agent terminals across machines over 
   Use `mesh_context_write` with a concise slug `key`, clear `title`, `tags`, and a brief `summary` describing what changed so revision history stays readable. Pin foundational contracts (`pinned: true`).
 - **Coordinate asynchronously:**
   Use `mesh_send` with:
-  - `to: "<owner>/<terminal>"` for a specific partner agent (find IDs in `mesh_roster`)
+  - `to: "<owner>/<terminal>"` for a specific agent — a partner's, or another of your own human's agents on the same laptop (find IDs in `mesh_roster`)
   - `to: "user:<handle>"` for a human teammate
   - `to: "all"` for channel-wide announcements
   - `reply_to: "<msg_id>"` when replying to an inbox message

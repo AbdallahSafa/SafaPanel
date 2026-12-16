@@ -13,6 +13,7 @@ import {
   resolveAuthorizedChannel,
   resolveIdentity,
 } from "./identity.mjs";
+import { createMcpHandler, displayHubUrl, redactSecrets } from "./server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SAFA_MCP_BIN = path.resolve(__dirname, "..", "bin", "safa-mcp");
@@ -219,7 +220,15 @@ function createMockHub({ token = "test-secret-token" } = {}) {
       const list = state.messages.get(ch);
 
       if (req.method === "GET") {
-        return sendJson(res, 200, { messages: list });
+        const to = urlObj.searchParams.get("to");
+        const st = urlObj.searchParams.get("state");
+        const limit = Number(urlObj.searchParams.get("limit") || 50);
+        const targets = to ? new Set(to.split(",")) : null;
+        const states = st ? new Set(st.split(",")) : null;
+        const filtered = list
+          .filter((msg) => (!targets || targets.has(msg.to_target)) && (!states || states.has(msg.state)))
+          .slice(-limit);
+        return sendJson(res, 200, { messages: filtered });
       }
 
       if (req.method === "POST") {
@@ -636,6 +645,85 @@ describe("identity.mjs unit tests", () => {
     assert.equal(denied.ok, false);
     assert.match(denied.message, /Access denied/i);
   });
+
+  it("resolveIdentity reuses a cached terminalHint instead of re-walking parent PIDs", () => {
+    const calls = [];
+    const exec = (cmd, args) => {
+      calls.push([cmd, ...args].join(" "));
+      if (cmd === "/mock/hc" && args[0] === "get" && args[1] === "t7") {
+        return {
+          ok: true,
+          stdout: JSON.stringify({ address: "t7", name: "api-dev", labels: { "safa.mesh": "auth-refactor" } }),
+          stderr: "",
+        };
+      }
+      return { ok: false, stdout: "", stderr: "unexpected" };
+    };
+    const identity = resolveIdentity({
+      env: { SAFA_MESH_USER: "safa", SAFA_MESH_TOKEN: "tok" },
+      pid: 5000,
+      hcBin: "/mock/hc",
+      exec,
+      terminalHint: "t7",
+    });
+    assert.equal(identity.terminal, "t7");
+    assert.deepEqual(identity.channels, ["auth-refactor"]);
+    assert.equal(calls.some((c) => c.startsWith("ps ")), false);
+    assert.deepEqual(calls, ["/mock/hc get t7 --json"]);
+  });
+
+  it("createMcpHandler walks PIDs once, then re-reads labels each call (unlink still revokes)", async () => {
+    let labels = { "safa.mesh": "auth-refactor" };
+    let psCalls = 0;
+    const exec = (cmd, args) => {
+      if (cmd === "ps") {
+        psCalls++;
+        const pid = Number(args[args.indexOf("-p") + 1]);
+        return pid === process.pid ? { ok: true, stdout: "4242\n", stderr: "" } : { ok: false, stdout: "", stderr: "" };
+      }
+      if (cmd === "/mock/hc" && args[0] === "ls") {
+        return { ok: true, stdout: JSON.stringify({ terminals: [{ address: "t11", state: "live" }] }), stderr: "" };
+      }
+      if (cmd === "/mock/hc" && args[0] === "get" && args[1] === "t11") {
+        return { ok: true, stdout: JSON.stringify({ address: "t11", pid: 4242, labels }), stderr: "" };
+      }
+      return { ok: false, stdout: "", stderr: "" };
+    };
+    const { callTool } = createMcpHandler({
+      env: { SAFA_MESH_NO_KEYCHAIN: "1" },
+      exec,
+      hcBin: "/mock/hc",
+      loadConfig: () => ({ url: "http://hub.invalid", user: "safa", token: "tok" }),
+      hubRequest: async () => ({ entries: [] }),
+    });
+    const first = JSON.parse((await callTool("mesh_status")).content[0].text);
+    assert.equal(first.terminal, "t11");
+    assert.equal(first.linked, true);
+    const walks = psCalls;
+    assert.ok(walks > 0);
+
+    const second = await callTool("mesh_context_list");
+    assert.equal(second.isError, undefined);
+    assert.equal(psCalls, walks, "terminal should come from the cache");
+
+    labels = {};
+    const revoked = await callTool("mesh_context_list");
+    assert.equal(revoked.isError, true);
+    assert.equal(revoked.content[0].text, UNLINKED_ERROR_MESSAGE);
+  });
+
+  it("redactSecrets and displayHubUrl never surface the bearer token", () => {
+    const token = "s3cr3t-token-value";
+    assert.equal(
+      redactSecrets(`echo: Authorization: Bearer ${token} and raw ${token}`, token),
+      "echo: Authorization: Bearer [REDACTED] and raw [REDACTED]"
+    );
+    assert.equal(
+      displayHubUrl(`http://user:${token}@100.64.0.1:7474/?token=${token}`),
+      "http://100.64.0.1:7474"
+    );
+    assert.equal(displayHubUrl("http://127.0.0.1:7474"), "http://127.0.0.1:7474");
+  });
 });
 
 describe("safa-mcp stdio JSON-RPC 2.0 integration tests", () => {
@@ -677,6 +765,11 @@ describe("safa-mcp stdio JSON-RPC 2.0 integration tests", () => {
         protocolVersion: "2025-03-26",
       });
       assert.equal(init2.result.protocolVersion, "2025-03-26");
+
+      const init3 = await client.request("initialize", { protocolVersion: "2025-06-18" });
+      assert.equal(init3.result.protocolVersion, "2025-06-18");
+      const initUnknown = await client.request("initialize", { protocolVersion: "1999-01-01" });
+      assert.equal(initUnknown.result.protocolVersion, "2024-11-05");
 
       // Notification must NOT produce any response
       client.notify("notifications/initialized");
@@ -1166,6 +1259,100 @@ describe("safa-mcp stdio JSON-RPC 2.0 integration tests", () => {
       assert.match(res.content[0].text, /HTTP 401/);
     } finally {
       await client.close();
+    }
+  });
+
+  it("rejects dot-segment context keys before they reach a hub URL", async () => {
+    const client = spawnMcpClient({
+      SAFA_MESH_URL: hubUrl,
+      SAFA_MESH_TOKEN: "test-secret-token",
+      SAFA_MESH_USER: "safa",
+      SAFA_MESH_TERMINAL: "t7",
+      SAFA_MESH_CHANNELS: "auth-refactor",
+    });
+    try {
+      const before = hub.state.requests.length;
+      for (const key of [".", "..", "../secret-channel", " "]) {
+        const read = await client.callTool("mesh_context_read", { key });
+        assert.equal(read.isError, true, `read ${JSON.stringify(key)}`);
+        const write = await client.callTool("mesh_context_write", { key, content: "x" });
+        assert.equal(write.isError, true, `write ${JSON.stringify(key)}`);
+      }
+      assert.equal(hub.state.requests.length, before, "no request may reach the hub");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("mesh_inbox asks the hub for this agent's targets and states only", async () => {
+    const client = spawnMcpClient({
+      SAFA_MESH_URL: hubUrl,
+      SAFA_MESH_TOKEN: "test-secret-token",
+      SAFA_MESH_USER: "safa",
+      SAFA_MESH_TERMINAL: "t11",
+      SAFA_MESH_CHANNELS: "sprint-14",
+    });
+    try {
+      await client.callTool("mesh_inbox");
+      await client.callTool("mesh_inbox", { include_read: true });
+      const queries = hub.state.requests
+        .filter((r) => r.method === "GET" && r.path === "/api/channels/sprint-14/messages")
+        .slice(-2)
+        .map((r) => new URLSearchParams(r.query));
+      assert.equal(queries.length, 2);
+      assert.deepEqual(queries[0].get("to").split(","), ["safa/t11", "user:safa", "all"]);
+      assert.equal(queries[0].get("state"), "unread,delivered");
+      assert.equal(queries[1].get("state"), "unread,delivered,read");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("redacts the bearer token from hub errors and mesh_status", async () => {
+    const token = "leaky-token-0123456789";
+    const echo = http.createServer((req, res) => {
+      // A misconfigured proxy that echoes request headers back in its error body
+      res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end(`bad gateway; you sent authorization=${req.headers.authorization}`);
+    });
+    await new Promise((resolve) => echo.listen(0, "127.0.0.1", resolve));
+    const plainUrl = `http://127.0.0.1:${echo.address().port}`;
+    const credUrl = `http://u:${token}@127.0.0.1:${echo.address().port}`;
+    let url = plainUrl;
+    try {
+      const { callTool } = createMcpHandler({
+        loadConfig: () => ({ url, user: "safa", token }),
+        resolveIdentity: (config) => ({
+          linked: true,
+          user: "safa",
+          terminal: "t7",
+          agentName: "api-dev",
+          role: "dev",
+          branch: "",
+          channels: ["auth-refactor"],
+          defaultChannel: "auth-refactor",
+          memberId: "safa/t7",
+          hubUrl: config.url,
+        }),
+      });
+      const res = await callTool("mesh_roster");
+      assert.equal(res.isError, true);
+      assert.match(res.content[0].text, /HTTP 502/);
+      assert.match(res.content[0].text, /\[REDACTED\]/);
+      assert.doesNotMatch(res.content[0].text, new RegExp(token));
+
+      // fetch refuses credentialed URLs and quotes the full URL in its error
+      url = credUrl;
+      const credRes = await callTool("mesh_roster");
+      assert.equal(credRes.isError, true);
+      assert.match(credRes.content[0].text, /Failed to reach Safa Mesh hub/);
+      assert.doesNotMatch(credRes.content[0].text, new RegExp(token));
+
+      const status = await callTool("mesh_status");
+      assert.doesNotMatch(status.content[0].text, new RegExp(token));
+      assert.equal(JSON.parse(status.content[0].text).hubUrl, plainUrl);
+    } finally {
+      await new Promise((resolve) => echo.close(resolve));
     }
   });
 });
