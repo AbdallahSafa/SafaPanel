@@ -1,0 +1,139 @@
+# Safa Panel
+
+A side panel for the [Herdr](https://herdr.dev) desktop app, plus **Safa Glass**,
+a layout that gives the whole window a dark frosted-glass look with a retro
+terminal feel: translucent cards, mono type, phosphor green, amber and cyan.
+
+- `mods/safa-panel/`: the panel (a Herdr mod).
+- `layouts/safa-glass.json`: Herdr's default layout, with the blurred glass
+  look and the panel docked on the right.
+- `mesh/`: **Safa Mesh** — a zero-dependency Node.js 22+ shared-context hub,
+  MCP server, and agent skill for opt-in multiplayer agent collaboration over
+  Tailscale.
+
+## Install
+
+```sh
+./install.sh                      # copy the mod, layout, and safa-hub / safa-mcp shims
+./install.sh --mesh               # also install the safa-mesh skill and register the MCP server
+herdr-app do layout.switch --name safa-glass
+```
+
+Your own layout is untouched. To go back: `herdr-app do layout.switch --name main`
+(or `ctrl-shift-l` to cycle layouts).
+
+The mod is copied, not linked, because Herdr doesn't hot-reload a symlinked
+mod. While you work on it, `./install.sh --watch` copies each saved change
+across, and the panel reloads in place.
+
+Show or hide the panel from the command palette: **Safa Panel: show or hide**.
+**Safa Panel: open in a tab** opens it as a tab in any layout.
+
+## The six tabs
+
+- **AGENTS**: every agent terminal, grouped by role, with who needs you first.
+  The pills at the top filter by role. Each agent also has a **`+PAIR` / `#channel`**
+  pill to opt it in (or unlink it) from a Safa Mesh channel.
+- **PAIR**: opt-in multiplayer shared context, live linked roster, soft claims,
+  and human-in-the-loop agent messaging across laptops over Tailscale.
+- **LINEAR**: issues for the Linear team linked to the space you're looking at.
+- **USAGE**: Claude Code, Antigravity, Codex and Grok usage, read from what
+  each CLI keeps on this machine, plus the plan limits a CLI reports itself.
+  Only the CLIs found here get a card, and the most used one comes first.
+  Claude Code reports its 5-hour and weekly limits only to a status line:
+  `./install.sh --claude-limits` adds one (`claude-limits.sh`) to
+  `~/.claude/settings.json`, unless you already have a status line.
+- **SKILLS**: the skills each agent CLI has installed.
+- **MCP**: the MCP servers Claude Code, the Claude app, Codex, Grok and
+  Antigravity are set up with, and which are running now. A server that drives
+  a desktop app (Roblox Studio, Blender) shows as that app:
+  - Click the row to open the app or bring it to the front.
+  - The chips are the agents that called the server, latest first, with how
+    long ago (click one to go to it). Every session starts its own copy of
+    every server, so agents that only have it loaded are counted, not listed.
+    Calls are read from Claude Code's transcripts; other CLIs only count as loaded.
+  - `in use`: an agent called it in the last two minutes. `2 at once`: several
+    did, and they share one scene. `app closed`: agents have the server but
+    the app isn't open.
+  - **save** saves the open place or `.blend`, and **▶ / ■** starts or stops a
+    Studio play test. These go through the app's own MCP server.
+  - **thumbs** shows a picture of each open app's window, taken every 10
+    seconds while the tab shows. macOS allows this only once Herdr has the
+    Screen Recording permission (System Settings › Privacy & Security), which
+    then also covers the programs Herdr's terminals run. The pictures are kept
+    in `~/.config/herdr-app/mods/safa-panel-shots/`.
+
+## Safa Mesh (Multiplayer Agent Shared Context)
+
+Safa Mesh lets explicitly linked local agents on your laptop and a partner's
+laptop share live decisions, contracts, soft file claims, and messages — without
+committing `CONTEXT.md` / `DECISIONS.md` files to git and without auto-injecting
+unexpected prompts into running terminals.
+
+### How it stays private & safe
+- **Opt-in per Herdr terminal:** Unlinked agents cannot see or read any channel.
+  Link a terminal from the **AGENTS** tab (`+PAIR`) or from a shell:
+  ```sh
+  hc label t7 safa.mesh=auth-refactor
+  hc label t7 safa.mesh=                 # unlink immediately
+  ```
+- **No surprise auto-injection:** Agents pull context and inbox messages via MCP
+  tools (`mesh_context_read`, `mesh_inbox`). Incoming messages push live to
+  `SafaPanel` over WebSocket, where *you* choose **DELIVER** (runs `hc send`),
+  **REPLY** (answer as human), or **DISMISS**.
+- **Zero dependencies:** Both `safa-hub` and `safa-mcp` run directly on Node.js 22+
+  (`node:sqlite` + built-in HTTP + RFC 6455 WebSocket).
+
+### Quickstart over Tailscale
+
+1. **Host (one person, or an always-on Tailscale box):**
+   ```sh
+   ./install.sh --mesh
+   safa-hub --init --host "$(tailscale ip -4)" --port 7474
+   safa-hub --host "$(tailscale ip -4)" --port 7474
+   ```
+   Share the printed Tailscale URL (`http://100.x.y.z:7474`) and bearer token
+   with your partner (and share the host node via Tailscale Node Sharing if you
+   use separate Tailscale accounts).
+
+2. **Both partners (in SafaPanel → PAIR tab):**
+   - Paste the Hub URL, your handle (e.g. `safa`), and the bearer token.
+   - The token is stored in the macOS Keychain (service `safa-mesh-token`,
+     account `safa-panel`), and `~/.config/safa-mesh/config.json` stores the URL
+     and handle for `safa-mcp`.
+   - Create a channel (e.g. `auth-refactor`), then link only the specific agents
+     you want participating from **AGENTS → `+PAIR`**.
+
+3. **To remove the saved mesh token from Keychain:**
+   ```sh
+   security delete-generic-password -a safa-panel -s safa-mesh-token
+   ```
+
+4. **Run tests:**
+   ```sh
+   node --disable-warning=ExperimentalWarning --test mesh/hub/hub.test.mjs mesh/mcp/mcp.test.mjs mesh/e2e.test.mjs
+   ```
+
+## Linear key
+
+Paste a personal API key (Linear: Settings › Security & access) into the
+LINEAR tab. It is stored in the macOS keychain (service `linear-api-key`,
+account `safa-panel`), never in a file, and only sent to Linear. To remove it:
+
+```sh
+security delete-generic-password -a safa-panel -s linear-api-key
+```
+
+## Roles
+
+Each agent belongs to one role: Orchestrator, Development, Review, UI Design
+or Product Management. The panel guesses the role from the agent's name and
+title (an agent that leads helpers is an orchestrator); a guessed role shows
+with a `?`, like `DEV?`. Click the pill to set the role yourself, or **AUTO**
+to go back to guessing. A set role is stored as the terminal's `safa.role`
+label in herdr-core, so it stays with the terminal, and you can also set it from
+a shell:
+
+```sh
+hc label t7 safa.role=review
+```

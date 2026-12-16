@@ -1,0 +1,1372 @@
+// Safa Mesh PAIR tab: real-time multiplayer channels, linked agent roster,
+// human-approved message delivery, and shared context notes.
+import { Buffer } from "buffer";
+import { div } from "gpui-kit";
+import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
+import { mkdir } from "fs/promises";
+import { exec, hc, terminals, panes, run, home, checking, notify, readTextFile, writeTextFile, setShared } from "herdr";
+import { WebSocket } from "websocket";
+import { G, MONO, card, heading, mono, pill, empty, basename } from "./ui.js";
+import { ROLES } from "./agents.js";
+
+const KEYCHAIN_SERVICE = "safa-mesh-token";
+const KEYCHAIN_ACCOUNT = "safa-panel";
+const KEYCHAIN_ARGS = ["-a", KEYCHAIN_ACCOUNT, "-s", KEYCHAIN_SERVICE];
+const MESH_LABEL = "safa.mesh";
+const ROLE_LABEL = "safa.role";
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const STATUS_COLOR = { working: G.cyan, blocked: G.red, error: G.red, done: G.phosphor, idle: G.dim };
+const ROLE_BY_ID = new Map(ROLES.map(r => [r.id, r]));
+const HUB_SNIPPET = "safa-hub --init && safa-hub";
+
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
+
+function slugify(s) {
+  return (s ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[^a-z0-9]+|[-_]+$/g, "")
+    .slice(0, 48);
+}
+
+function parseChannels(raw) {
+  return [...new Set(
+    (raw ?? "").split(",").map(s => s.trim().toLowerCase()).filter(s => SLUG_RE.test(s)),
+  )];
+}
+
+function parseTags(raw) {
+  if (Array.isArray(raw)) return raw.map(t => String(t).trim()).filter(Boolean);
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.map(t => String(t).trim()).filter(Boolean);
+    } catch { /* treat as csv */ }
+    return raw.split(",").map(t => t.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function timeAgo(ms) {
+  if (!ms) return "";
+  const d = Math.max(0, Date.now() - ms);
+  if (d < 60000) return "now";
+  const m = Math.floor(d / 60000);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h`;
+  return `${Math.floor(h / 24)}d`;
+}
+
+function hcError(r) {
+  try { return JSON.parse(r.stderr).error.message; } catch { return r.stderr?.trim() || "failed"; }
+}
+
+function decodeFrame(raw) {
+  return typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+}
+
+function field(state, height = 30) {
+  return Input.new(state).h(height).px(10).rounded(10)
+    .border_1().border_color(G.lineHi).bg(G.track)
+    .font_family(MONO).text_size(11).text_color(G.ink);
+}
+
+function fallbackMarkdown(snapshot) {
+  if (!snapshot?.channel) return "";
+  const entries = [...(snapshot.context ?? [])].sort((a, b) =>
+    (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated_at || 0) - (a.updated_at || 0));
+  const lines = [`# ${snapshot.channel.title || snapshot.channel.id}`, ""];
+  if (snapshot.channel.description) lines.push(snapshot.channel.description, "");
+  for (const e of entries) {
+    lines.push(`## ${e.pinned ? "[PINNED] " : ""}${e.title || e.key} (\`${e.key}\` v${e.version ?? 1})`);
+    const tags = parseTags(e.tags);
+    if (tags.length) lines.push(`_Tags: ${tags.join(", ")}_`);
+    lines.push("", e.content ?? "", "");
+  }
+  return lines.join("\n").trim() + "\n";
+}
+
+export class PairTab {
+  constructor() {
+    this.url = (localStorage.getItem("mesh.url") || "").replace(/\/+$/, "");
+    this.user = localStorage.getItem("mesh.user") || basename(home()) || "user";
+    this.token = undefined; // undefined: unread, null: none saved, string: loaded
+    this.selectedChannel = localStorage.getItem("mesh.channel") || null;
+
+    this.conn = "disconnected"; // live | polling | connecting | offline | disconnected
+    this.ws = null;
+    this.wsGen = 0;
+    this.started = false;
+    this.busy = false;
+    this.error = null;
+    this.configError = null;
+    this.flash = null;
+    this.flashUntil = 0;
+
+    this.channels = [];
+    this.showArchived = false;
+    this.snapshot = null;
+    this.lastPresenceHash = null;
+    this.lastPresenceAt = 0;
+    this.lastPollAt = 0;
+    this.lastPingAt = 0;
+
+    // UI state
+    this.showSettings = false;
+    this.showNewChannel = false;
+    this.confirmArchiveCh = false;
+    this.showAllMessages = false;
+    this.replyingTo = null;
+    this.composeTarget = "all";
+    this.pickingDeliver = null; // msgId when picking which local agent gets a broadcast
+    this.confirmDeliver = null; // { msgId, terminal, name, status }
+    this.expandedCtx = new Set();
+    this.editingCtx = null; // null | "__new__" | entry.key
+    this.editingCtxPinned = false;
+    this.confirmDeleteCtx = null;
+
+    // Retained input states (created once outside render)
+    this.urlInput = InputState.new({ placeholder: "http://100.x.y.z:7474", value: this.url });
+    this.userInput = InputState.new({ placeholder: "your handle (e.g. safa)", value: this.user });
+    this.tokenInput = InputState.new({ placeholder: "mesh bearer token" });
+    this.tokenInput.set_masked(true);
+    this.tokenInput.on("submit", (_e, cx) => this.saveConfig(cx));
+
+    this.newChTitle = InputState.new({ placeholder: "Channel title (e.g. Auth Refactor)" });
+    this.newChId = InputState.new({ placeholder: "slug (optional, auto from title)" });
+    this.newChDesc = InputState.new({ placeholder: "Description (optional)" });
+    this.newChTitle.on("submit", (_e, cx) => this.createChannel(cx));
+    this.newChDesc.on("submit", (_e, cx) => this.createChannel(cx));
+
+    this.replyInput = InputState.new({ placeholder: "Reply as human…" });
+    this.replyInput.on("submit", (_e, cx) => this.sendReply(cx));
+
+    this.composeInput = InputState.new({ placeholder: "Message channel as human…" });
+    this.composeInput.on("submit", (_e, cx) => this.sendCompose(cx));
+
+    this.ctxKeyInput = InputState.new({ placeholder: "key-slug (optional, auto from title)" });
+    this.ctxTitleInput = InputState.new({ placeholder: "Note title" });
+    this.ctxTagsInput = InputState.new({ placeholder: "tags, comma-separated" });
+    this.ctxBodyInput = TextareaState.new({ placeholder: "Shared context content (Markdown)…", rows: 5 });
+    this.ctxBodyInput.set_auto_grow(4, 12);
+    this.ctxBodyInput.set_soft_wrap(true);
+  }
+
+  configured() { return Boolean(this.url && this.token); }
+
+  unreadCount() {
+    if (!this.configured()) return 0;
+    let total = 0;
+    for (const ch of this.channels) {
+      if (ch.archived) continue;
+      if (this.snapshot?.channel?.id === ch.id && Array.isArray(this.snapshot.messages)) {
+        total += this.snapshot.messages.filter(m => m.state === "unread" && m.from_user !== this.user).length;
+      } else {
+        total += Number(ch.unread_count) || 0;
+      }
+    }
+    return total;
+  }
+
+  setFlash(text, cx) {
+    this.flash = text;
+    this.flashUntil = Date.now() + 3500;
+    cx.notify();
+  }
+
+  publishKnownChannels() {
+    if (checking()) return;
+    const summary = this.channels.map(c => ({ id: c.id, title: c.title, archived: Boolean(c.archived) }));
+    try { localStorage.setItem("mesh.channels", JSON.stringify(summary)); } catch { /* ignore */ }
+    setShared("mesh.channels", summary);
+  }
+
+  start(cx) {
+    if (checking() || this.started) return;
+    this.started = true;
+    cx.spawn(async (cx) => {
+      // Read token from macOS Keychain first.
+      const r = await exec("security", ["find-generic-password", ...KEYCHAIN_ARGS, "-w"])
+        .catch(e => ({ code: -1, stdout: "", stderr: String(e) }));
+      if (r.code === 0 && r.stdout.trim()) {
+        this.token = r.stdout.trim();
+      } else {
+        this.token = null;
+        if (r.code !== 44 && r.code !== 0) {
+          this.configError = `Keychain: ${r.stderr?.trim() || `exit ${r.code}`}`;
+        }
+      }
+      // If no URL saved yet, opportunistically prefill URL & user from ~/.config/safa-mesh/config.json.
+      if (!this.url) {
+        const rawCfg = await readTextFile(`${home()}/.config/safa-mesh/config.json`).catch(() => null);
+        if (rawCfg) {
+          try {
+            const cfg = JSON.parse(rawCfg);
+            if (cfg.url && typeof cfg.url === "string") {
+              this.url = cfg.url.replace(/\/+$/, "");
+              this.urlInput.set_value(this.url);
+              localStorage.setItem("mesh.url", this.url);
+            }
+            if (cfg.user && typeof cfg.user === "string" && !localStorage.getItem("mesh.user")) {
+              this.user = cfg.user.trim() || this.user;
+              this.userInput.set_value(this.user);
+              localStorage.setItem("mesh.user", this.user);
+            }
+          } catch { /* ignore malformed config */ }
+        }
+      }
+      if (this.configured()) {
+        await this.refreshAll(cx);
+        this.syncPresence(cx, true);
+        this.connectWs(cx);
+      }
+      cx.notify();
+    });
+  }
+
+  load(cx) {
+    if (checking()) return;
+    if (!this.started) { this.start(cx); return; }
+    if (!this.configured()) { cx.notify(); return; }
+    cx.spawn(async (cx) => {
+      await this.refreshAll(cx);
+      this.syncPresence(cx, false);
+      if (this.conn !== "live" && this.conn !== "connecting") this.connectWs(cx);
+    });
+  }
+
+  tick(cx) {
+    if (checking()) return;
+    if (this.flash && Date.now() > this.flashUntil) { this.flash = null; cx.notify(); }
+    this.backgroundTick(cx, true);
+  }
+
+  backgroundTick(cx, active = false) {
+    if (checking() || !this.configured()) return;
+    this.syncPresence(cx, false);
+    const now = Date.now();
+    if (this.conn === "live" && this.ws && now - this.lastPingAt > 25000) {
+      this.lastPingAt = now;
+      this.ws.write(JSON.stringify({ type: "ping" })).catch(() => {});
+    }
+    // Graceful HTTP polling fallback whenever WS is not live.
+    const interval = active ? 5000 : 15000;
+    if (this.conn !== "live" && now - this.lastPollAt >= interval) {
+      this.lastPollAt = now;
+      cx.spawn(async (cx) => { await this.refreshAll(cx); });
+    }
+  }
+
+  close() {
+    this.wsGen++;
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      sock.close().catch(() => {});
+    }
+    this.conn = "disconnected";
+  }
+
+  async api(method, path, body, opts = {}) {
+    if (checking()) return null;
+    const base = (opts.url ?? this.url).replace(/\/+$/, "");
+    const token = opts.token ?? this.token;
+    if (!base || !token) throw new Error("Hub not configured");
+    const headers = { Authorization: `Bearer ${token}` };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const r = await fetch(`${base}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await r.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    if (!r.ok) {
+      const err = new Error(data?.error?.message || `HTTP ${r.status}`);
+      err.status = r.status;
+      err.code = data?.error?.code;
+      throw err;
+    }
+    return data;
+  }
+
+  wsUrl() {
+    const base = this.url.replace(/\/+$/, "").replace(/^http/i, "ws");
+    return `${base}/ws?token=${encodeURIComponent(this.token)}`;
+  }
+
+  connectWs(cx) {
+    if (checking() || !this.configured()) return;
+    const gen = ++this.wsGen;
+    if (this.ws) {
+      const prev = this.ws;
+      this.ws = null;
+      prev.close().catch(() => {});
+    }
+    this.conn = "connecting";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let backoff = 2000;
+      while (gen === this.wsGen && this.configured()) {
+        let sock = null;
+        try {
+          sock = await WebSocket.connect(this.wsUrl());
+          if (gen !== this.wsGen) { await sock.close().catch(() => {}); return; }
+          this.ws = sock;
+          this.conn = "live";
+          this.error = null;
+          this.lastPingAt = Date.now();
+          backoff = 2000;
+          cx.notify();
+          await this.refreshAll(cx);
+          for (;;) {
+            const frame = await sock.read();
+            if (gen !== this.wsGen) break;
+            let evt = null;
+            try { evt = JSON.parse(decodeFrame(frame)); } catch { continue; }
+            this.handleWsEvent(evt, cx);
+          }
+        } catch {
+          if (gen !== this.wsGen) return;
+          this.ws = null;
+          this.conn = this.channels.length || this.snapshot ? "polling" : "offline";
+          cx.notify();
+        } finally {
+          if (sock) {
+            if (this.ws === sock) this.ws = null;
+            await sock.close().catch(() => {});
+          }
+        }
+        if (gen !== this.wsGen) return;
+        await cx.sleep(backoff);
+        backoff = Math.min(backoff * 2, 15000);
+      }
+    });
+  }
+
+  handleWsEvent(evt, cx) {
+    if (!evt || typeof evt !== "object") return;
+    const activeId = this.selectedChannel;
+    switch (evt.type) {
+      case "hello":
+      case "pong":
+        return;
+      case "channel.updated":
+        cx.spawn(async (cx) => { await this.refreshAll(cx); });
+        return;
+      case "presence":
+        cx.spawn(async (cx) => {
+          await this.fetchChannels();
+          if (activeId && (!evt.channel_ids || evt.channel_ids.includes(activeId))) {
+            await this.fetchSnapshot(activeId);
+          }
+          cx.notify();
+        });
+        return;
+      case "context.updated":
+        if (evt.channel_id === activeId && this.snapshot && evt.entry) {
+          const rest = (this.snapshot.context ?? []).filter(e => e.key !== evt.entry.key);
+          this.snapshot = { ...this.snapshot, context: [evt.entry, ...rest] };
+          cx.notify();
+        }
+        return;
+      case "context.deleted":
+        if (evt.channel_id === activeId && this.snapshot) {
+          this.snapshot = { ...this.snapshot, context: (this.snapshot.context ?? []).filter(e => e.key !== evt.key) };
+          cx.notify();
+        }
+        return;
+      case "claim.updated":
+        if (evt.channel_id === activeId && this.snapshot && evt.claim) {
+          const rest = (this.snapshot.claims ?? []).filter(c => c.scope !== evt.claim.scope);
+          this.snapshot = { ...this.snapshot, claims: [evt.claim, ...rest] };
+          cx.notify();
+        }
+        return;
+      case "claim.deleted":
+        if (evt.channel_id === activeId && this.snapshot) {
+          this.snapshot = { ...this.snapshot, claims: (this.snapshot.claims ?? []).filter(c => c.scope !== evt.scope) };
+          cx.notify();
+        }
+        return;
+      case "message.created": {
+        const msg = evt.message;
+        if (evt.channel_id === activeId && this.snapshot && msg) {
+          const exists = (this.snapshot.messages ?? []).some(m => m.id === msg.id);
+          if (!exists) this.snapshot = { ...this.snapshot, messages: [msg, ...(this.snapshot.messages ?? [])] };
+        }
+        if (msg && msg.from_user !== this.user && !checking()) {
+          const ch = this.channels.find(c => c.id === evt.channel_id);
+          if (ch && evt.channel_id !== activeId) ch.unread_count = (Number(ch.unread_count) || 0) + 1;
+          const body = msg.body?.length > 140 ? `${msg.body.slice(0, 139)}…` : (msg.body ?? "");
+          notify({
+            title: `#${evt.channel_id} · ${msg.from_name || msg.from_user}`,
+            body,
+            level: "info",
+            action: { name: "safa-panel.pair" },
+          });
+        }
+        cx.notify();
+        return;
+      }
+      case "message.updated": {
+        const msg = evt.message;
+        if (evt.channel_id === activeId && this.snapshot && msg) {
+          this.snapshot = {
+            ...this.snapshot,
+            messages: (this.snapshot.messages ?? []).map(m => m.id === msg.id ? msg : m),
+          };
+        }
+        cx.spawn(async (cx) => { await this.fetchChannels(); cx.notify(); });
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  async fetchChannels() {
+    if (checking() || !this.configured()) return false;
+    const res = await this.api("GET", `/api/channels?include_archived=${this.showArchived ? 1 : 0}`);
+    if (!res) return false;
+    this.channels = res.channels ?? [];
+    this.publishKnownChannels();
+    // Keep selectedChannel valid if available.
+    if (this.channels.length) {
+      if (!this.selectedChannel || !this.channels.some(c => c.id === this.selectedChannel)) {
+        const active = this.channels.find(c => !c.archived) ?? this.channels[0];
+        this.selectedChannel = active.id;
+        localStorage.setItem("mesh.channel", this.selectedChannel);
+      }
+    } else {
+      this.selectedChannel = null;
+      this.snapshot = null;
+    }
+    return true;
+  }
+
+  async fetchSnapshot(channelId = this.selectedChannel) {
+    if (checking() || !this.configured() || !channelId) return false;
+    const snap = await this.api("GET", `/api/channels/${encodeURIComponent(channelId)}/snapshot`);
+    if (snap && channelId === this.selectedChannel) this.snapshot = snap;
+    return Boolean(snap);
+  }
+
+  async refreshAll(cx) {
+    if (checking() || !this.configured()) return;
+    this.busy = true;
+    cx.notify();
+    try {
+      await this.fetchChannels();
+      if (this.selectedChannel) await this.fetchSnapshot(this.selectedChannel);
+      this.error = null;
+      if (this.conn === "offline" || this.conn === "disconnected") this.conn = "polling";
+    } catch (e) {
+      if (e.status === 401) {
+        this.error = "Hub rejected token (401). Open ⚙ to update your token.";
+      } else {
+        this.error = `Hub unreachable (${e.message}).`;
+      }
+      if (this.conn !== "live") this.conn = "offline";
+    } finally {
+      this.busy = false;
+      cx.notify();
+    }
+  }
+
+  // Publish ONLY live local terminals that explicitly carry a non-empty `safa.mesh` label.
+  collectLocalLinkedAgents() {
+    const paneByTerm = new Map(panes().filter(p => p.terminal).map(p => [p.terminal, p]));
+    const live = terminals().filter(t => t.state === "live");
+    const out = [];
+    for (const t of live) {
+      const channels = parseChannels(t.labels?.[MESH_LABEL]);
+      if (!channels.length) continue;
+      const title = clean(t.title);
+      const roleRaw = t.labels?.[ROLE_LABEL] ?? "";
+      const role = ROLE_BY_ID.has(roleRaw) ? roleRaw : "dev";
+      const entry = {
+        terminal: t.address,
+        name: t.name || title || t.template || t.program?.name || t.address,
+        role,
+        status: t.status ?? "idle",
+        branch: paneByTerm.get(t.address)?.branch ?? "",
+        doing: t.report?.msg || (t.name ? title : ""),
+      };
+      for (const channel_id of channels) {
+        out.push({ channel_id, ...entry });
+      }
+    }
+    return out;
+  }
+
+  syncPresence(cx, force = false) {
+    if (checking() || !this.configured()) return;
+    const payload = { owner: this.user, agents: this.collectLocalLinkedAgents() };
+    const hash = JSON.stringify(payload);
+    const now = Date.now();
+    if (!force && hash === this.lastPresenceHash && now - this.lastPresenceAt < 30000) return;
+    this.lastPresenceHash = hash;
+    this.lastPresenceAt = now;
+    cx.spawn(async (cx) => {
+      try {
+        await this.api("POST", "/api/presence", payload);
+        if (force && this.selectedChannel) {
+          await this.fetchSnapshot(this.selectedChannel);
+          cx.notify();
+        }
+      } catch {
+        // Retry next tick
+        this.lastPresenceHash = null;
+      }
+    });
+  }
+
+  // --- Config & Keychain actions ---
+
+  saveConfig(cx) {
+    if (checking()) return;
+    const url = this.urlInput.value().trim().replace(/\/+$/, "");
+    const user = this.userInput.value().trim() || basename(home()) || "user";
+    const typedToken = this.tokenInput.value().trim();
+    const token = typedToken || (typeof this.token === "string" ? this.token : "");
+
+    if (!/^https?:\/\/[^/\s]+/i.test(url)) {
+      this.configError = "Enter a valid Hub URL (e.g. http://127.0.0.1:7474 or http://100.x.y.z:7474).";
+      cx.notify();
+      return;
+    }
+    if (!token) {
+      this.configError = "Enter the hub bearer token.";
+      cx.notify();
+      return;
+    }
+
+    this.busy = true;
+    this.configError = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const health = await fetch(`${url}/health`);
+        if (!health.ok) throw new Error(`Health check failed (HTTP ${health.status})`);
+        await this.api("GET", "/api/channels?include_archived=0", undefined, { url, token });
+        if (typedToken) {
+          const r = await exec("security", ["add-generic-password", "-U", ...KEYCHAIN_ARGS, "-w", token])
+            .catch(e => ({ code: 1, stderr: String(e) }));
+          if (r.code !== 0) throw new Error(`Keychain: ${r.stderr?.trim() || `exit ${r.code}`}`);
+        }
+        this.url = url;
+        this.user = user;
+        this.token = token;
+        localStorage.setItem("mesh.url", url);
+        localStorage.setItem("mesh.user", user);
+        // Mirror url + user (never token) into ~/.config/safa-mesh/config.json so safa-mcp picks it up automatically.
+        try {
+          const cfgDir = `${home()}/.config/safa-mesh`;
+          const cfgPath = `${cfgDir}/config.json`;
+          await mkdir(cfgDir, { recursive: true });
+          const rawPrev = await readTextFile(cfgPath).catch(() => null);
+          let prev = {};
+          if (rawPrev) { try { prev = JSON.parse(rawPrev) ?? {}; } catch { prev = {}; } }
+          const next = { ...prev, url, user };
+          if (typedToken) delete next.token;
+          await writeTextFile(cfgPath, `${JSON.stringify(next, null, 2)}\n`, rawPrev);
+        } catch { /* non-fatal: localStorage + Keychain still saved */ }
+        this.tokenInput.set_value("");
+        this.showSettings = false;
+        this.configError = null;
+        this.error = null;
+        this.lastPresenceHash = null;
+        await this.refreshAll(cx);
+        this.syncPresence(cx, true);
+        this.connectWs(cx);
+        this.setFlash("Connected to Safa Mesh", cx);
+      } catch (e) {
+        this.configError = e.status === 401
+          ? "Hub rejected token (401 Unauthorized)."
+          : `Couldn't connect: ${e.message}`;
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  forgetToken(cx) {
+    if (checking()) return;
+    this.close();
+    cx.spawn(async (cx) => {
+      await exec("security", ["delete-generic-password", ...KEYCHAIN_ARGS]).catch(() => null);
+      this.token = null;
+      this.channels = [];
+      this.snapshot = null;
+      this.selectedChannel = null;
+      this.showSettings = false;
+      this.error = null;
+      this.configError = null;
+      this.publishKnownChannels();
+      cx.notify();
+    });
+  }
+
+  // --- Channel actions ---
+
+  selectChannel(id, cx) {
+    if (checking()) return;
+    this.selectedChannel = id;
+    localStorage.setItem("mesh.channel", id);
+    this.replyingTo = null;
+    this.pickingDeliver = null;
+    this.confirmDeliver = null;
+    this.editingCtx = null;
+    this.confirmDeleteCtx = null;
+    this.confirmArchiveCh = false;
+    this.composeTarget = "all";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.fetchSnapshot(id);
+        this.error = null;
+      } catch (e) {
+        this.error = `Couldn't load #${id}: ${e.message}`;
+      }
+      cx.notify();
+    });
+  }
+
+  createChannel(cx) {
+    if (checking()) return;
+    const title = this.newChTitle.value().trim();
+    const rawId = this.newChId.value().trim();
+    const id = rawId ? slugify(rawId) : slugify(title);
+    const description = this.newChDesc.value().trim();
+    if (!title) { this.error = "Channel title is required."; cx.notify(); return; }
+    if (!SLUG_RE.test(id)) { this.error = "Channel slug must start with a-z/0-9 (letters, digits, - or _)."; cx.notify(); return; }
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.api("POST", "/api/channels", { id, title, description, created_by: this.user });
+        const createdId = res?.channel?.id || id;
+        this.newChTitle.set_value("");
+        this.newChId.set_value("");
+        this.newChDesc.set_value("");
+        this.showNewChannel = false;
+        this.error = null;
+        await this.fetchChannels();
+        this.selectChannel(createdId, cx);
+        this.setFlash(`Created #${createdId}`, cx);
+      } catch (e) {
+        this.error = `Couldn't create channel: ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  toggleArchiveChannel(ch, cx) {
+    if (checking() || !ch) return;
+    const nextArchived = ch.archived ? 0 : 1;
+    this.confirmArchiveCh = false;
+    cx.spawn(async (cx) => {
+      try {
+        await this.api("PATCH", `/api/channels/${encodeURIComponent(ch.id)}`, { archived: nextArchived });
+        await this.fetchChannels();
+        if (this.selectedChannel) await this.fetchSnapshot(this.selectedChannel);
+        this.setFlash(nextArchived ? `Archived #${ch.id}` : `Restored #${ch.id}`, cx);
+      } catch (e) {
+        this.error = `Couldn't update #${ch.id}: ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  // --- Inbox actions ---
+
+  localAgentsInChannel() {
+    if (!this.selectedChannel) return [];
+    const live = terminals().filter(t => t.state === "live");
+    return live.filter(t => parseChannels(t.labels?.[MESH_LABEL]).includes(this.selectedChannel)).map(t => ({
+      terminal: t.address,
+      name: t.name || clean(t.title) || t.template || t.address,
+      status: t.status ?? "idle",
+    }));
+  }
+
+  deliverTargetFor(msg) {
+    const prefix = `${this.user}/`;
+    if (msg.to_target?.startsWith(prefix)) {
+      return { kind: "direct", terminal: msg.to_target.slice(prefix.length) };
+    }
+    if (msg.to_target === "all" || msg.to_target === `user:${this.user}`) {
+      const local = this.localAgentsInChannel();
+      if (local.length === 1) return { kind: "direct", terminal: local[0].terminal };
+      if (local.length > 1) return { kind: "pick", local };
+    }
+    return null;
+  }
+
+  requestDeliver(msg, terminal, force, cx) {
+    if (checking()) return;
+    const live = terminals().find(t => t.state === "live" && t.address === terminal);
+    if (!live) {
+      this.error = `Terminal ${terminal} is not running locally.`;
+      this.confirmDeliver = null;
+      this.pickingDeliver = null;
+      cx.notify();
+      return;
+    }
+    const status = live.status ?? "idle";
+    const name = live.name || clean(live.title) || live.address;
+    if (!force && (status === "working" || status === "blocked")) {
+      this.confirmDeliver = { msgId: msg.id, terminal, name, status };
+      this.pickingDeliver = null;
+      cx.notify();
+      return;
+    }
+    this.confirmDeliver = null;
+    this.pickingDeliver = null;
+    const chId = this.selectedChannel;
+    const payload = `[Safa Mesh #${chId}] From ${msg.from_name || msg.from_user} (${msg.from_agent}) [msg:${msg.id}]: ${msg.body}`;
+    cx.spawn(async (cx) => {
+      const args = status === "blocked" && force ? ["send", "--force", terminal, payload] : ["send", terminal, payload];
+      const r = await hc(args).catch(e => ({ code: 1, stderr: String(e) }));
+      if (r.code !== 0) {
+        this.error = `hc send ${terminal} failed: ${hcError(r)}`;
+        cx.notify();
+        return;
+      }
+      try {
+        await this.api("PATCH", `/api/channels/${encodeURIComponent(chId)}/messages/${encodeURIComponent(msg.id)}`, { state: "delivered" });
+        if (this.snapshot?.messages) {
+          this.snapshot = {
+            ...this.snapshot,
+            messages: this.snapshot.messages.map(m => m.id === msg.id ? { ...m, state: "delivered" } : m),
+          };
+        }
+        this.error = null;
+        this.setFlash(`Delivered to ${name} (${terminal})`, cx);
+      } catch (e) {
+        this.error = `Delivered locally, but failed to update Hub: ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  setMessageState(msg, state, cx) {
+    if (checking() || !this.selectedChannel) return;
+    const chId = this.selectedChannel;
+    cx.spawn(async (cx) => {
+      try {
+        await this.api("PATCH", `/api/channels/${encodeURIComponent(chId)}/messages/${encodeURIComponent(msg.id)}`, { state });
+        if (this.snapshot?.messages) {
+          this.snapshot = {
+            ...this.snapshot,
+            messages: this.snapshot.messages.map(m => m.id === msg.id ? { ...m, state } : m),
+          };
+        }
+        await this.fetchChannels();
+        cx.notify();
+      } catch (e) {
+        this.error = `Couldn't update message: ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  sendReply(cx) {
+    if (checking() || !this.selectedChannel || !this.replyingTo) return;
+    const body = this.replyInput.value().trim();
+    if (!body) return;
+    const orig = this.snapshot?.messages?.find(m => m.id === this.replyingTo);
+    if (!orig) { this.replyingTo = null; cx.notify(); return; }
+    const toTarget = orig.from_agent && orig.from_agent !== "human"
+      ? orig.from_agent
+      : `user:${orig.from_user}`;
+    const chId = this.selectedChannel;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.api("POST", `/api/channels/${encodeURIComponent(chId)}/messages`, {
+          from_user: this.user,
+          from_agent: "human",
+          from_name: `${this.user} (human)`,
+          to_target: toTarget,
+          body,
+          reply_to: orig.id,
+        });
+        if (orig.state === "unread" && orig.from_user !== this.user) {
+          await this.api("PATCH", `/api/channels/${encodeURIComponent(chId)}/messages/${encodeURIComponent(orig.id)}`, { state: "read" }).catch(() => null);
+        }
+        this.replyInput.set_value("");
+        this.replyingTo = null;
+        if (res?.message && this.snapshot?.messages && !this.snapshot.messages.some(m => m.id === res.message.id)) {
+          this.snapshot = {
+            ...this.snapshot,
+            messages: [
+              res.message,
+              ...this.snapshot.messages.map(m => (m.id === orig.id && m.state === "unread" && m.from_user !== this.user) ? { ...m, state: "read" } : m),
+            ],
+          };
+        }
+        this.error = null;
+        this.setFlash(`Replied to ${toTarget}`, cx);
+      } catch (e) {
+        this.error = `Reply failed: ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  sendCompose(cx) {
+    if (checking() || !this.selectedChannel) return;
+    const body = this.composeInput.value().trim();
+    if (!body) return;
+    const chId = this.selectedChannel;
+    const target = this.composeTarget || "all";
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.api("POST", `/api/channels/${encodeURIComponent(chId)}/messages`, {
+          from_user: this.user,
+          from_agent: "human",
+          from_name: `${this.user} (human)`,
+          to_target: target,
+          body,
+        });
+        this.composeInput.set_value("");
+        if (res?.message && this.snapshot?.messages && !this.snapshot.messages.some(m => m.id === res.message.id)) {
+          this.snapshot = { ...this.snapshot, messages: [res.message, ...this.snapshot.messages] };
+        }
+        this.error = null;
+        cx.notify();
+      } catch (e) {
+        this.error = `Send failed: ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  // --- Shared Context actions ---
+
+  openNewContext(cx) {
+    if (this.editingCtx === "__new__") {
+      this.editingCtx = null;
+      cx.notify();
+      return;
+    }
+    this.editingCtx = "__new__";
+    this.editingCtxPinned = false;
+    this.ctxKeyInput.set_value("");
+    this.ctxTitleInput.set_value("");
+    this.ctxTagsInput.set_value("");
+    this.ctxBodyInput.set_value("");
+    cx.notify();
+  }
+
+  openEditContext(entry, cx) {
+    this.editingCtx = entry.key;
+    this.editingCtxPinned = Boolean(entry.pinned);
+    this.ctxKeyInput.set_value(entry.key);
+    this.ctxTitleInput.set_value(entry.title || entry.key);
+    this.ctxTagsInput.set_value(parseTags(entry.tags).join(", "));
+    this.ctxBodyInput.set_value(entry.content || "");
+    this.expandedCtx.add(entry.key);
+    cx.notify();
+  }
+
+  saveContext(cx) {
+    if (checking() || !this.selectedChannel || !this.editingCtx) return;
+    const isNew = this.editingCtx === "__new__";
+    const title = this.ctxTitleInput.value().trim();
+    const key = isNew ? slugify(this.ctxKeyInput.value().trim() || title) : this.editingCtx;
+    const content = this.ctxBodyInput.value();
+    const tags = parseTags(this.ctxTagsInput.value());
+    if (!SLUG_RE.test(key)) {
+      this.error = "Context key must be a valid slug (a-z, 0-9, -, _).";
+      cx.notify();
+      return;
+    }
+    if (!content.trim()) {
+      this.error = "Context content cannot be empty.";
+      cx.notify();
+      return;
+    }
+    const chId = this.selectedChannel;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.api("PUT", `/api/channels/${encodeURIComponent(chId)}/context/${encodeURIComponent(key)}`, {
+          title: title || key,
+          content,
+          tags,
+          pinned: this.editingCtxPinned,
+          updated_by: `${this.user} (human)`,
+        });
+        this.editingCtx = null;
+        this.expandedCtx.add(key);
+        if (res?.entry && this.snapshot) {
+          const rest = (this.snapshot.context ?? []).filter(e => e.key !== res.entry.key);
+          this.snapshot = { ...this.snapshot, context: [res.entry, ...rest] };
+        } else {
+          await this.fetchSnapshot(chId);
+        }
+        this.error = null;
+        this.setFlash(`Saved note "${title || key}"`, cx);
+      } catch (e) {
+        this.error = `Couldn't save context: ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  togglePinContext(entry, cx) {
+    if (checking() || !this.selectedChannel) return;
+    const chId = this.selectedChannel;
+    const nextPinned = !entry.pinned;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.api("PUT", `/api/channels/${encodeURIComponent(chId)}/context/${encodeURIComponent(entry.key)}`, {
+          title: entry.title || entry.key,
+          content: entry.content ?? "",
+          tags: parseTags(entry.tags),
+          pinned: nextPinned,
+          updated_by: `${this.user} (human)`,
+        });
+        if (res?.entry && this.snapshot) {
+          this.snapshot = {
+            ...this.snapshot,
+            context: (this.snapshot.context ?? []).map(e => e.key === entry.key ? res.entry : e),
+          };
+        }
+        cx.notify();
+      } catch (e) {
+        this.error = `Couldn't ${nextPinned ? "pin" : "unpin"} note: ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  deleteContext(key, cx) {
+    if (checking() || !this.selectedChannel) return;
+    const chId = this.selectedChannel;
+    this.confirmDeleteCtx = null;
+    cx.spawn(async (cx) => {
+      try {
+        await this.api("DELETE", `/api/channels/${encodeURIComponent(chId)}/context/${encodeURIComponent(key)}`);
+        this.expandedCtx.delete(key);
+        if (this.editingCtx === key) this.editingCtx = null;
+        if (this.snapshot) {
+          this.snapshot = { ...this.snapshot, context: (this.snapshot.context ?? []).filter(e => e.key !== key) };
+        }
+        this.setFlash(`Deleted "${key}"`, cx);
+      } catch (e) {
+        this.error = `Couldn't delete "${key}": ${e.message}`;
+        cx.notify();
+      }
+    });
+  }
+
+  exportMarkdown(cx) {
+    if (checking() || !this.selectedChannel) return;
+    const chId = this.selectedChannel;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.api("GET", `/api/channels/${encodeURIComponent(chId)}/export`);
+        const md = res?.markdown || fallbackMarkdown(this.snapshot);
+        cx.write_to_clipboard(md);
+        this.setFlash("Exported Markdown to clipboard", cx);
+      } catch {
+        const md = fallbackMarkdown(this.snapshot);
+        if (md) {
+          cx.write_to_clipboard(md);
+          this.setFlash("Copied local Markdown to clipboard", cx);
+        } else {
+          this.error = "Nothing to export.";
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  // --- Render helpers ---
+
+  renderSetupCard() {
+    const isEdit = this.configured();
+    return card()
+      .child(heading(isEdit ? "Hub Settings" : "Connect Safa Mesh",
+        isEdit ? pill("mesh-cfg-close", "CLOSE", G.muted, false).on_click((_e, cx) => { this.showSettings = false; this.configError = null; cx.notify(); }) : null))
+      .child(div().text_size(11.5).text_color(G.muted).child(
+        "Connect to your private Tailscale Safa Mesh hub. Your bearer token is stored in macOS Keychain (never in localStorage)."))
+      .child(v_flex().gap(4)
+        .child(mono("HUB URL", G.dim, 9.5))
+        .child(field(this.urlInput)))
+      .child(v_flex().gap(4)
+        .child(mono("YOUR HANDLE", G.dim, 9.5))
+        .child(field(this.userInput)))
+      .child(v_flex().gap(4)
+        .child(mono(isEdit ? "BEARER TOKEN (leave blank to keep saved)" : "BEARER TOKEN", G.dim, 9.5))
+        .child(field(this.tokenInput)))
+      .child(h_flex().flex_wrap().gap(6)
+        .child(pill("mesh-connect", this.busy ? "CONNECTING…" : (isEdit ? "SAVE & RECONNECT" : "CONNECT"), G.phosphor, true)
+          .on_click((_e, cx) => this.saveConfig(cx)))
+        .when(isEdit, el => el.child(pill("mesh-forget", "FORGET TOKEN", G.red, false)
+          .tooltip("Remove token from macOS Keychain and disconnect")
+          .on_click((_e, cx) => this.forgetToken(cx)))))
+      .when(Boolean(this.configError), el => el.child(mono(this.configError, G.red, 10.5)))
+      .child(v_flex().gap(4).pt(4).border_t_1().border_color(G.line)
+        .child(mono("START LOCAL HUB", G.dim, 9.5))
+        .child(h_flex().items_center().gap(6).px(8).py(6).rounded(10).bg(G.track).border_1().border_color(G.line)
+          .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(10).text_color(G.cyan).child(HUB_SNIPPET))
+          .child(pill("mesh-copy-hub", "COPY", G.cyan, false)
+            .on_click((_e, cx) => { cx.write_to_clipboard(HUB_SNIPPET); this.setFlash("Copied hub start command", cx); }))));
+  }
+
+  renderHeader() {
+    const connMeta = {
+      live: { color: G.phosphor, label: "WS LIVE", tip: "WebSocket connected" },
+      polling: { color: G.amber, label: "POLL", tip: "WebSocket reconnecting — polling HTTP" },
+      connecting: { color: G.cyan, label: "SYNC…", tip: "Connecting to Hub…" },
+      offline: { color: G.red, label: "OFFLINE", tip: "Hub unreachable" },
+      disconnected: { color: G.dim, label: "OFF", tip: "Disconnected" },
+    }[this.conn] ?? { color: G.dim, label: "OFF", tip: "" };
+
+    return h_flex().items_center().gap(6)
+      .child(h_flex().id("mesh-conn-ind").items_center().gap(5).tooltip(connMeta.tip)
+        .child(div().w(7).h(7).rounded_full().bg(connMeta.color)
+          .when(this.conn === "connecting", el => el.loop("opacity", { from: 0.3, to: 1, period: 900 })))
+        .child(mono(connMeta.label, connMeta.color, 9.5)))
+      .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(10).text_color(G.dim)
+        .child(`@${this.user} · ${this.url.replace(/^https?:\/\//i, "")}`))
+      .child(pill("mesh-refresh", this.busy ? "…" : "↻", G.muted, false).px(7)
+        .tooltip("Refresh channels & sync presence")
+        .on_click((_e, cx) => {
+          cx.spawn(async (cx) => { await this.refreshAll(cx); });
+          this.syncPresence(cx, true);
+        }))
+      .child(pill("mesh-settings", "⚙", G.cyan, this.showSettings).px(7)
+        .tooltip("Hub settings & Keychain token")
+        .on_click((_e, cx) => {
+          this.showSettings = !this.showSettings;
+          this.configError = null;
+          if (this.showSettings) {
+            this.urlInput.set_value(this.url);
+            this.userInput.set_value(this.user);
+            this.tokenInput.set_value("");
+          }
+          cx.notify();
+        }));
+  }
+
+  renderChannelBar() {
+    const active = this.channels.find(c => c.id === this.selectedChannel) ?? null;
+    return v_flex().gap(6)
+      .child(h_flex().flex_wrap().items_center().gap(5)
+        .children(this.channels.map(ch => {
+          const isSel = ch.id === this.selectedChannel;
+          const unread = isSel && this.snapshot?.messages
+            ? this.snapshot.messages.filter(m => m.state === "unread" && m.from_user !== this.user).length
+            : (Number(ch.unread_count) || 0);
+          const label = unread > 0 ? `#${ch.id} · ${unread}` : `#${ch.id}`;
+          const color = ch.archived ? G.dim : (unread > 0 && !isSel ? G.amber : G.cyan);
+          const tip = [ch.title, ch.description, `${ch.member_count ?? 0} agents · ${ch.context_count ?? 0} notes`, ch.archived ? "(archived)" : ""]
+            .filter(Boolean).join(" — ");
+          return pill(`ch-${ch.id}`, label, color, isSel)
+            .tooltip(tip)
+            .on_click((_e, cx) => this.selectChannel(ch.id, cx));
+        }))
+        .child(pill("ch-new-btn", this.showNewChannel ? "✕ NEW" : "+ NEW", G.phosphor, this.showNewChannel)
+          .on_click((_e, cx) => { this.showNewChannel = !this.showNewChannel; cx.notify(); }))
+        .child(pill("ch-arch-toggle", this.showArchived ? "HIDE ARCH" : "ARCHIVED", G.dim, this.showArchived)
+          .tooltip("Show or hide archived channels")
+          .on_click((_e, cx) => {
+            this.showArchived = !this.showArchived;
+            cx.spawn(async (cx) => { await this.refreshAll(cx); });
+          })))
+      .when(this.showNewChannel, el => el.child(card()
+        .child(heading("New Channel"))
+        .child(field(this.newChTitle, 28))
+        .child(field(this.newChId, 28))
+        .child(field(this.newChDesc, 28))
+        .child(h_flex().gap(6)
+          .child(pill("ch-create-go", "CREATE", G.phosphor, true).on_click((_e, cx) => this.createChannel(cx)))
+          .child(pill("ch-create-cancel", "CANCEL", G.muted, false).on_click((_e, cx) => { this.showNewChannel = false; cx.notify(); })))))
+      .when(Boolean(active) && !this.showNewChannel, el => el.child(h_flex().items_center().gap(6).px(4)
+        .child(v_flex().flex_1().min_w_0().gap(1)
+          .child(div().truncate().text_size(12).text_color(G.ink).child(active.title || active.id))
+          .when(Boolean(active.description), e => e.child(div().truncate().text_size(10.5).text_color(G.muted).child(active.description))))
+        .when(!this.confirmArchiveCh, e => e.child(pill("ch-arch-btn", active.archived ? "UNARCHIVE" : "ARCHIVE", active.archived ? G.phosphor : G.dim, false)
+          .text_size(9.5).px(7)
+          .on_click((_e, cx) => {
+            if (active.archived) this.toggleArchiveChannel(active, cx);
+            else { this.confirmArchiveCh = true; cx.notify(); }
+          })))
+        .when(this.confirmArchiveCh, e => e.child(h_flex().gap(4)
+          .child(pill("ch-arch-yes", "CONFIRM", G.red, true).text_size(9.5).px(7)
+            .on_click((_e, cx) => this.toggleArchiveChannel(active, cx)))
+          .child(pill("ch-arch-no", "CANCEL", G.muted, false).text_size(9.5).px(7)
+            .on_click((_e, cx) => { this.confirmArchiveCh = false; cx.notify(); }))))));
+  }
+
+  renderRosterCard() {
+    const members = this.snapshot?.members ?? [];
+    const claims = this.snapshot?.claims ?? [];
+    const claimsByAgent = new Map();
+    const matchedScopes = new Set();
+    for (const c of claims) {
+      const list = claimsByAgent.get(c.agent) ?? [];
+      list.push(c);
+      claimsByAgent.set(c.agent, list);
+    }
+
+    const mine = members.filter(m => m.owner === this.user);
+    const remote = members.filter(m => m.owner !== this.user);
+    const ordered = [...mine, ...remote];
+
+    const renderMember = (m) => {
+      const isMine = m.owner === this.user;
+      const role = ROLE_BY_ID.get(m.role) ?? ROLE_BY_ID.get("dev");
+      const statusColor = STATUS_COLOR[m.status] ?? G.dim;
+      const agentClaims = claimsByAgent.get(m.member_id) ?? [];
+      for (const c of agentClaims) matchedScopes.add(c.scope);
+      const seenAge = !isMine && m.last_seen && Date.now() - m.last_seen > 120000 ? ` · ${timeAgo(m.last_seen)}` : "";
+
+      return v_flex().id(`mbr-${m.member_id}`).gap(3).px(8).py(6).rounded(10).cursor_pointer()
+        .hover(s => s.bg(G.glassHi))
+        .tooltip(isMine
+          ? `Your agent (${m.terminal}) — click to focus`
+          : `Partner agent (${m.member_id}) — click to target in compose`)
+        .on_click((_e, cx) => {
+          if (isMine) run("agent.focus", { terminal: m.terminal });
+          else { this.composeTarget = m.member_id; this.setFlash(`Composing to ${m.member_id}`, cx); }
+        })
+        .child(h_flex().items_center().gap(7)
+          .child(div().w(7).h(7).flex_none().rounded_full().bg(statusColor)
+            .when(m.status === "working", el => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
+          .child(div().flex_1().min_w_0().truncate().text_size(12).text_color(G.ink).child(m.name || m.terminal))
+          .child(div().flex_none().px(5).py(1).rounded_full().border_1().border_color(role.color).bg(`${role.color}20`)
+            .font_family(MONO).text_size(9).text_color(role.color).child(role.short))
+          .child(mono(isMine ? `you/${m.terminal}` : `@${m.owner}`, isMine ? G.phosphor : G.violet, 9.5)))
+        .child(h_flex().flex_wrap().items_center().gap(6).pl(14)
+          .child(mono(`${m.status || "idle"}${seenAge}`, statusColor, 9.5))
+          .when(Boolean(m.branch), el => el.child(mono(`⎇ ${m.branch}`, G.cyan, 9.5)))
+          .when(Boolean(m.doing), el => el.child(div().flex_1().min_w_0().truncate().text_size(10.5).text_color(G.muted).child(m.doing))))
+        .when(agentClaims.length > 0, el => el.child(h_flex().flex_wrap().gap(4).pl(14)
+          .children(agentClaims.map((c, idx) => div().id(`clm-${m.member_id}-${idx}`).px(6).py(1).rounded_full().bg(`${G.amber}1f`).border_1().border_color(`${G.amber}66`)
+            .font_family(MONO).text_size(9).text_color(G.amber)
+            .tooltip(c.note ? `${c.scope}: ${c.note}` : `Claimed by ${m.member_id}`)
+            .child(`⚑ ${c.scope}`)))));
+    };
+
+    const orphanClaims = claims.filter(c => !matchedScopes.has(c.scope));
+
+    return card()
+      .child(heading("Linked Agents", mono(`${members.length} linked`, members.length ? G.phosphor : G.dim, 10)))
+      .when(!ordered.length, el => el.child(empty("no agents linked — use +PAIR in AGENTS tab")))
+      .when(ordered.length > 0, el => el.child(v_flex().gap(2).children(ordered.map(renderMember))))
+      .when(orphanClaims.length > 0, el => el.child(v_flex().gap(4).pt(4).border_t_1().border_color(G.line)
+        .child(mono("ACTIVE CLAIMS", G.dim, 9.5))
+        .child(h_flex().flex_wrap().gap(4).children(orphanClaims.map((c, idx) =>
+          div().id(`oclm-${idx}`).px(6).py(2).rounded_full().bg(`${G.amber}1a`).border_1().border_color(`${G.amber}55`)
+            .font_family(MONO).text_size(9.5).text_color(G.amber)
+            .tooltip(`${c.agent}${c.note ? ` — ${c.note}` : ""}`)
+            .child(`⚑ ${c.scope} (${c.owner})`))))));
+  }
+
+  renderInboxCard() {
+    const allMsgs = [...(this.snapshot?.messages ?? [])].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    const unread = allMsgs.filter(m => m.state === "unread" && m.from_user !== this.user).length;
+    const shown = this.showAllMessages ? allMsgs : allMsgs.filter(m => m.state !== "dismissed");
+    const members = this.snapshot?.members ?? [];
+
+    const renderMsg = (m) => {
+      const isIncomingUnread = m.state === "unread" && m.from_user !== this.user;
+      const isHuman = m.from_agent === "human";
+      const deliver = m.state !== "dismissed" ? this.deliverTargetFor(m) : null;
+      const isConfirm = this.confirmDeliver?.msgId === m.id;
+      const isPicking = this.pickingDeliver === m.id;
+      const isReplying = this.replyingTo === m.id;
+      const stateTag = m.state === "delivered" ? ["DELIVERED", G.cyan]
+        : m.state === "read" ? ["READ", G.dim]
+          : m.state === "dismissed" ? ["DISMISSED", G.dim]
+            : isIncomingUnread ? ["NEW", G.amber]
+              : null;
+
+      return v_flex().gap(5).p(8).rounded(12)
+        .border_1().border_color(isIncomingUnread ? `${G.amber}80` : G.line)
+        .bg(isIncomingUnread ? `${G.amber}12` : G.track)
+        .child(h_flex().items_center().gap(6)
+          .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(10)
+            .text_color(isHuman ? G.phosphor : G.cyan)
+            .child(`${m.from_name || m.from_user} → ${m.to_target}`))
+          .when(Boolean(stateTag), el => el.child(mono(stateTag[0], stateTag[1], 9)))
+          .child(mono(timeAgo(m.created_at), G.dim, 9.5)))
+        .child(div().text_size(11.5).text_color(m.state === "dismissed" ? G.dim : G.ink).child(m.body ?? ""))
+        .child(h_flex().flex_wrap().gap(5)
+          .when(Boolean(deliver), el => el.child(
+            pill(`msg-del-${m.id}`, deliver.kind === "direct" ? `DELIVER → ${deliver.terminal}` : "DELIVER ▾", G.phosphor, isPicking || isConfirm)
+              .text_size(9.5).px(7)
+              .tooltip("Send into local agent terminal via hc send")
+              .on_click((_e, cx) => {
+                if (deliver.kind === "direct") this.requestDeliver(m, deliver.terminal, false, cx);
+                else { this.pickingDeliver = isPicking ? null : m.id; this.confirmDeliver = null; cx.notify(); }
+              })))
+          .child(pill(`msg-rep-${m.id}`, isReplying ? "CANCEL" : "REPLY", G.cyan, isReplying)
+            .text_size(9.5).px(7)
+            .on_click((_e, cx) => {
+              this.replyingTo = isReplying ? null : m.id;
+              this.replyInput.set_value("");
+              cx.notify();
+            }))
+          .when(m.state !== "dismissed", el => el.child(
+            pill(`msg-dis-${m.id}`, "DISMISS", G.muted, false)
+              .text_size(9.5).px(7)
+              .on_click((_e, cx) => this.setMessageState(m, "dismissed", cx)))))
+        .when(isPicking && deliver?.kind === "pick", el => el.child(h_flex().flex_wrap().items_center().gap(5).pt(2)
+          .child(mono("to:", G.dim, 9.5))
+          .children(deliver.local.map(a => pill(`msg-pick-${m.id}-${a.terminal}`, `${a.name} (${a.terminal})`, G.phosphor, false)
+            .text_size(9.5).px(7)
+            .on_click((_e, cx) => this.requestDeliver(m, a.terminal, false, cx))))))
+        .when(isConfirm, el => el.child(v_flex().gap(5).p(7).rounded(10).bg(`${G.amber}1a`).border_1().border_color(`${G.amber}70`)
+          .child(mono(`${this.confirmDeliver.name} (${this.confirmDeliver.terminal}) is ${this.confirmDeliver.status}.`, G.amber, 10))
+          .child(h_flex().gap(5)
+            .child(pill(`msg-force-${m.id}`, "DELIVER ANYWAY", G.amber, true).text_size(9.5).px(7)
+              .on_click((_e, cx) => this.requestDeliver(m, this.confirmDeliver.terminal, true, cx)))
+            .child(pill(`msg-fcan-${m.id}`, "CANCEL", G.muted, false).text_size(9.5).px(7)
+              .on_click((_e, cx) => { this.confirmDeliver = null; cx.notify(); })))))
+        .when(isReplying, el => el.child(v_flex().gap(5).pt(2)
+          .child(field(this.replyInput, 28))
+          .child(h_flex().gap(5)
+            .child(pill(`msg-sendrep-${m.id}`, "SEND REPLY", G.phosphor, true).text_size(9.5).px(7)
+              .on_click((_e, cx) => this.sendReply(cx)))
+            .child(pill(`msg-canrep-${m.id}`, "CANCEL", G.muted, false).text_size(9.5).px(7)
+              .on_click((_e, cx) => { this.replyingTo = null; cx.notify(); })))));
+    };
+
+    // Compose targets: ALL + unique members
+    const targets = [["all", "ALL"], ...members.map(m => [m.member_id, m.owner === this.user ? `you/${m.terminal}` : `${m.owner}/${m.name}`])];
+
+    return card()
+      .child(heading("Inbox", h_flex().items_center().gap(6)
+        .child(mono(unread ? `${unread} unread` : `${shown.length}`, unread ? G.amber : G.dim, 10))
+        .child(pill("inbox-filter", this.showAllMessages ? "ALL" : "ACTIVE", G.muted, this.showAllMessages)
+          .text_size(9).px(6)
+          .tooltip(this.showAllMessages ? "Showing dismissed too" : "Hiding dismissed messages")
+          .on_click((_e, cx) => { this.showAllMessages = !this.showAllMessages; cx.notify(); }))))
+      .when(!shown.length, el => el.child(empty("no messages in this channel")))
+      .when(shown.length > 0, el => el.child(v_flex().gap(6).children(shown.slice(0, 25).map(renderMsg))))
+      .child(v_flex().gap(5).pt(6).border_t_1().border_color(G.line)
+        .child(h_flex().flex_wrap().items_center().gap(4)
+          .child(mono("TO", G.dim, 9.5))
+          .children(targets.map(([val, label]) =>
+            pill(`cmp-to-${val}`, label, G.cyan, this.composeTarget === val).text_size(9).px(6)
+              .on_click((_e, cx) => { this.composeTarget = val; cx.notify(); }))))
+        .child(h_flex().items_center().gap(6)
+          .child(div().flex_1().min_w_0().child(field(this.composeInput, 28)))
+          .child(pill("cmp-send", "SEND", G.cyan, true).px(9)
+            .on_click((_e, cx) => this.sendCompose(cx)))));
+  }
+
+  renderContextEditor() {
+    const isNew = this.editingCtx === "__new__";
+    return v_flex().gap(6).p(9).rounded(12).border_1().border_color(`${G.phosphor}66`).bg(G.track)
+      .child(mono(isNew ? "NEW CONTEXT NOTE" : `EDITING #${this.editingCtx}`, G.phosphor, 10))
+      .when(isNew, el => el.child(field(this.ctxKeyInput, 28)))
+      .child(field(this.ctxTitleInput, 28))
+      .child(field(this.ctxTagsInput, 28))
+      .child(Textarea.new(this.ctxBodyInput).min_h(90).p(8).rounded(10)
+        .border_1().border_color(G.lineHi).bg(G.base)
+        .font_family(MONO).text_size(11).text_color(G.ink))
+      .child(h_flex().flex_wrap().gap(5)
+        .child(pill("ctx-ed-pin", this.editingCtxPinned ? "★ PINNED" : "☆ PIN", G.amber, this.editingCtxPinned)
+          .text_size(9.5).px(7)
+          .on_click((_e, cx) => { this.editingCtxPinned = !this.editingCtxPinned; cx.notify(); }))
+        .child(pill("ctx-ed-save", "SAVE NOTE", G.phosphor, true).text_size(9.5).px(8)
+          .on_click((_e, cx) => this.saveContext(cx)))
+        .child(pill("ctx-ed-cancel", "CANCEL", G.muted, false).text_size(9.5).px(7)
+          .on_click((_e, cx) => { this.editingCtx = null; cx.notify(); })));
+  }
+
+  renderContextCard() {
+    const entries = [...(this.snapshot?.context ?? [])].sort((a, b) =>
+      (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated_at || 0) - (a.updated_at || 0));
+
+    const renderEntry = (entry) => {
+      const open = this.expandedCtx.has(entry.key);
+      const isEditing = this.editingCtx === entry.key;
+      const isDeleting = this.confirmDeleteCtx === entry.key;
+      const tags = parseTags(entry.tags);
+
+      return v_flex().gap(5).p(8).rounded(12)
+        .border_1().border_color(entry.pinned ? `${G.amber}55` : G.line)
+        .bg(G.track)
+        .child(h_flex().id(`ctx-hdr-${entry.key}`).items_center().gap(6).cursor_pointer()
+          .on_click((_e, cx) => {
+            if (!this.expandedCtx.delete(entry.key)) this.expandedCtx.add(entry.key);
+            cx.notify();
+          })
+          .child(mono(open ? "▾" : "▸", G.muted, 10))
+          .when(Boolean(entry.pinned), el => el.child(mono("★", G.amber, 10.5)))
+          .child(v_flex().flex_1().min_w_0().gap(1)
+            .child(div().truncate().text_size(12).text_color(G.ink).child(entry.title || entry.key))
+            .child(div().truncate().font_family(MONO).text_size(9.5).text_color(G.dim)
+              .child(`${entry.key} · v${entry.version ?? 1} · ${entry.updated_by || "—"} · ${timeAgo(entry.updated_at)}`))))
+        .when(tags.length > 0, el => el.child(h_flex().flex_wrap().gap(4).pl(14)
+          .children(tags.map(t => div().px(5).py(1).rounded_full().bg(G.glass).border_1().border_color(G.line)
+            .font_family(MONO).text_size(9).text_color(G.muted).child(t)))))
+        .when(open && !isEditing, el => el.child(v_flex().gap(6).pt(2)
+          .child(div().p(8).rounded(10).bg(G.base).border_1().border_color(G.line)
+            .font_family(MONO).text_size(10.5).text_color(G.ink).child(entry.content || ""))
+          .child(h_flex().flex_wrap().gap(5)
+            .child(pill(`ctx-edit-${entry.key}`, "EDIT", G.cyan, false).text_size(9.5).px(7)
+              .on_click((_e, cx) => this.openEditContext(entry, cx)))
+            .child(pill(`ctx-pin-${entry.key}`, entry.pinned ? "UNPIN" : "PIN", G.amber, Boolean(entry.pinned)).text_size(9.5).px(7)
+              .on_click((_e, cx) => this.togglePinContext(entry, cx)))
+            .child(pill(`ctx-copy-${entry.key}`, "COPY", G.muted, false).text_size(9.5).px(7)
+              .on_click((_e, cx) => { cx.write_to_clipboard(entry.content || ""); this.setFlash(`Copied "${entry.key}"`, cx); }))
+            .when(!isDeleting, e => e.child(pill(`ctx-del-${entry.key}`, "DELETE", G.red, false).text_size(9.5).px(7)
+              .on_click((_e, cx) => { this.confirmDeleteCtx = entry.key; cx.notify(); })))
+            .when(isDeleting, e => e.child(h_flex().gap(4)
+              .child(pill(`ctx-del-yes-${entry.key}`, "CONFIRM DELETE", G.red, true).text_size(9.5).px(7)
+                .on_click((_e, cx) => this.deleteContext(entry.key, cx)))
+              .child(pill(`ctx-del-no-${entry.key}`, "CANCEL", G.muted, false).text_size(9.5).px(7)
+                .on_click((_e, cx) => { this.confirmDeleteCtx = null; cx.notify(); })))))))
+        .when(isEditing, el => el.child(this.renderContextEditor()));
+    };
+
+    return card()
+      .child(heading("Shared Context", h_flex().items_center().gap(5)
+        .child(pill("ctx-export", "EXPORT MD", G.cyan, false).text_size(9.5).px(7)
+          .tooltip("Copy channel context as Markdown to clipboard")
+          .on_click((_e, cx) => this.exportMarkdown(cx)))
+        .child(pill("ctx-new", this.editingCtx === "__new__" ? "✕" : "+ NOTE", G.phosphor, this.editingCtx === "__new__").text_size(9.5).px(7)
+          .on_click((_e, cx) => this.openNewContext(cx)))))
+      .when(this.editingCtx === "__new__", el => el.child(this.renderContextEditor()))
+      .when(!entries.length && this.editingCtx !== "__new__", el => el.child(empty("no shared context notes yet")))
+      .when(entries.length > 0, el => el.child(v_flex().gap(6).children(entries.map(renderEntry))));
+  }
+
+  render() {
+    const flash = this.flash && Date.now() <= this.flashUntil ? this.flash : null;
+    if (this.token === undefined && !checking()) {
+      return v_flex().gap(10).child(empty("reading keychain…"));
+    }
+    if (!this.configured()) {
+      return v_flex().gap(10)
+        .when(Boolean(flash), el => el.child(mono(flash, G.phosphor, 10.5)))
+        .child(this.renderSetupCard());
+    }
+
+    return v_flex().gap(10)
+      .child(this.renderHeader())
+      .when(Boolean(flash), el => el.child(mono(flash, G.phosphor, 10.5)))
+      .when(Boolean(this.error), el => el.child(mono(this.error, G.red, 10.5)))
+      .when(this.showSettings, el => el.child(this.renderSetupCard()))
+      .child(this.renderChannelBar())
+      .when(!this.selectedChannel, el => el.child(empty("no channels yet — click + NEW to create one")))
+      .when(Boolean(this.selectedChannel) && !this.snapshot, el => el.child(empty("loading channel…")))
+      .when(Boolean(this.selectedChannel) && Boolean(this.snapshot), el => el
+        .child(this.renderRosterCard())
+        .child(this.renderInboxCard())
+        .child(this.renderContextCard()));
+  }
+}

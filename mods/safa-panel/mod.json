@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "palette": [
+    { "title": "Safa Panel: show or hide", "command": "layout.toggle", "args": { "id": "safa-panel" }, "words": "pair mesh linear usage agents skills mcp glass" },
+    { "title": "Safa Panel: open in a tab", "command": "tab.new", "args": { "mod": "safa-panel", "name": "Safa Panel" }, "words": "pair mesh linear usage agents skills mcp" }
+  ]
+}

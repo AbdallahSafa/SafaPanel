@@ -1,0 +1,373 @@
+// The MCP servers each agent CLI is set up with, which of them are running
+// now, who is calling them, and the desktop app each one drives. An app's row
+// opens the app (or brings it to the front) and shows its window; its buttons
+// (save, play) are the only thing here that changes anything.
+import { div, image } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import { exec, appHome, checking, home, notify, readTextFile, run, settings, terminals } from "herdr";
+import { G, card, heading, mono, pill, empty, basename } from "./ui.js";
+import { ACTIONS, SHOTS, shots } from "./mcp-apps.js";
+
+const json = async (path) => JSON.parse(await readTextFile(path) ?? "{}");
+
+// A `{name: {command, args} | {url}}` table, as most CLIs write it. Only what
+// is shown is kept: a server's env can hold keys.
+const entries = (servers, where) => Object.entries(servers ?? {}).map(([name, s]) => ({
+  name, command: s.command, args: s.args ?? [], url: s.url ?? s.serverUrl, on: !s.disabled && s.enabled !== false, where,
+}));
+
+// Claude Code: ~/.claude.json holds the servers for every project and for
+// each project; an enabled plugin brings its own in .mcp.json.
+async function claude() {
+  const cfg = await json(`${home()}/.claude.json`);
+  const listed = await exec("claude", ["plugin", "list", "--json"]).then(r => JSON.parse(r.stdout), () => []);
+  const plugins = await Promise.all(listed.filter(p => p.enabled).map(async p => {
+    const m = await json(`${p.installPath}/.mcp.json`).catch(() => ({}));
+    return entries(m.mcpServers ?? m, `plugin ${p.id.split("@")[0]}`);
+  }));
+  return [
+    ...entries(cfg.mcpServers, "every project"),
+    ...Object.entries(cfg.projects ?? {}).flatMap(([path, p]) => entries(p.mcpServers, basename(path))),
+    ...plugins.flat(),
+  ];
+}
+
+const claudeApp = async () => entries((await json(`${home()}/Library/Application Support/Claude/claude_desktop_config.json`)).mcpServers);
+
+const CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
+
+async function codex() {
+  const list = (c) => exec(c, ["mcp", "list", "--json"], { cwd: home() });
+  return JSON.parse((await list(CODEX).catch(() => list("codex"))).stdout)
+    .map(s => ({ name: s.name, command: s.transport.command, args: s.transport.args ?? [], url: s.transport.url, on: s.enabled }));
+}
+
+// Grok names a server's program but not its arguments, and also loads Claude Code's servers.
+async function grok() {
+  const all = JSON.parse((await exec("grok", ["inspect", "--json"], { cwd: home() })).stdout).mcpServers ?? [];
+  return all.map(s => ({
+    name: s.name, command: s.transport === "stdio" ? s.target : undefined, args: [], url: s.transport === "stdio" ? undefined : s.target,
+    on: (s.compatibilityStatus ?? "enabled") === "enabled", where: s.vendor ? "borrowed from Claude Code" : undefined,
+  }));
+}
+
+const antigravity = async () => entries((await json(`${home()}/.gemini/config/mcp_config.json`)).mcpServers);
+
+const SOURCES = [["Claude Code", claude], ["Claude app", claudeApp], ["Codex", codex], ["Grok", grok], ["Antigravity", antigravity]];
+
+const norm = (s) => (s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+// One server per name, with every CLI that has it.
+function merge(found) {
+  const servers = new Map();
+  for (const [cli, list] of found) for (const e of list) {
+    const key = norm(e.name);
+    const s = servers.get(key) ?? { key, name: e.name, args: [], clis: [] };
+    servers.set(key, s);
+    // The fullest description wins (Grok's has no arguments).
+    if (e.command && (!s.command || e.args.length > s.args.length)) { s.command = e.command; s.args = e.args; }
+    s.url ??= e.url;
+    const c = s.clis.find(c => c.cli === cli) ?? s.clis[s.clis.push({ cli, on: false, where: [] }) - 1];
+    c.on ||= e.on;
+    if (e.where) c.where.push(e.where);
+  }
+  return [...servers.values()];
+}
+
+const LAUNCHERS = new Set(["npx", "npm", "pnpm", "bunx", "bun", "deno", "node", "uvx", "uv", "python", "python3", "docker", "sh", "bash"]);
+const VERBS = new Set(["tool", "run", "exec", "x", "dlx", "uvx"]);
+
+// The text that picks the server's process out of `ps`: its program, or what
+// a launcher (npx, uvx, ...) was asked to run.
+function needle(s) {
+  if (!s.command) return null;
+  if (!LAUNCHERS.has(basename(s.command))) return s.command;
+  return s.args.find(a => !a.startsWith("-") && !VERBS.has(a)) ?? null;
+}
+
+const appName = (bundle) => basename(bundle).replace(/\.app$/, "");
+
+// The desktop app a server works in: the bundle its program ships in, else an
+// installed app it is named after ("mcp-for-blender" and Blender.app).
+function appOf(s, installed) {
+  const inside = [s.command, ...s.args].map(a => /^(.*?\.app)\//.exec(a ?? "")?.[1]).find(Boolean);
+  if (inside) return inside;
+  const words = [s.name, ...s.args.filter(a => !a.startsWith("-")).map(basename)];
+  if (s.command && !LAUNCHERS.has(basename(s.command))) words.push(basename(s.command));
+  const hay = norm(words.join(" "));
+  const named = installed.filter(a => norm(appName(a)).length >= 4 && hay.includes(norm(appName(a))));
+  return named.sort((a, b) => b.length - a.length)[0] ?? null;
+}
+
+// Every process, the Herdr terminal each one runs in (only the id is taken
+// from its environment), the apps that are open, the apps installed, and each
+// Claude Code session's last MCP calls (calls.sh). $0 is the mod's folder.
+const SCAN = String.raw`ps -axo pid=,ppid=,command=
+echo @@
+ps eww -axo pid=,command= | sed -n 's/^ *\([0-9]*\) .* HC_TERMINAL_ID=\([^ ]*\).*/\1 \2/p'
+echo @@
+lsappinfo list | sed -n 's/.*bundle path="\(.*\.app\)".*/\1/p'
+echo @@
+ls -d /Applications/*.app "$HOME"/Applications/*.app 2>/dev/null
+echo @@
+sh "$0/calls.sh"`;
+
+async function scan() {
+  const out = (await exec("sh", ["-c", SCAN, `${appHome()}/mods/safa-panel`])).stdout.split(/^@@\n/m).map(t => t.split("\n").filter(Boolean));
+  const [ps = [], env = [], open = [], installed = [], used = []] = out;
+  const procs = new Map();
+  for (const l of ps) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l);
+    if (m) procs.set(m[1], { pid: m[1], ppid: m[2], cmd: m[3] });
+  }
+  // "mcp__Roblox_Studio__save_place" (a plugin's: "mcp__plugin_<plugin>_<server>__<tool>").
+  const calls = new Map();
+  for (const l of used) {
+    const [pid, at, name] = l.split("\t"), cut = name.lastIndexOf("__");
+    calls.set(pid, [...calls.get(pid) ?? [], { server: norm(name.slice(5, cut)), tool: name.slice(cut + 2), at: Date.parse(at) }]);
+  }
+  return { procs, terminal: new Map(env.map(l => l.split(" "))), open: new Set(open), installed, calls };
+}
+
+// Who started a server: the Herdr terminal it runs in, else the app above it.
+function user(p, live) {
+  for (let q = p, hops = 0; q && hops < 16; q = live.procs.get(q.ppid), hops++) {
+    const terminal = live.terminal.get(q.pid);
+    if (terminal) return { terminal };
+    const app = q === p ? null : /\/([^/]+)\.app\/Contents\/MacOS\//.exec(q.cmd)?.[1];
+    if (app) return { app };
+  }
+  return { app: "another program" };
+}
+
+// One per running copy (a launcher and the program it started count once),
+// with the last call its CLI made to this server, when the CLI records that.
+function sessions(s, live) {
+  const n = needle(s);
+  if (!n) return [];
+  const hit = (p) => Boolean(p?.cmd.includes(n));
+  return [...live.procs.values()].filter(p => hit(p) && !hit(live.procs.get(p.ppid))).map(p => {
+    const mine = (live.calls.get(p.ppid) ?? []).filter(c => c.server.endsWith(s.key));
+    return { ...user(p, live), last: mine.sort((a, b) => b.at - a.at)[0] ?? null };
+  });
+}
+
+// One per agent (or outside app) that has copies running, latest caller first.
+function users(s, live) {
+  const by = new Map();
+  for (const u of sessions(s, live)) {
+    const k = u.terminal ?? `app ${u.app}`, had = by.get(k);
+    by.set(k, { ...u, key: k, n: (had?.n ?? 0) + 1, last: (had?.last?.at ?? 0) > (u.last?.at ?? 0) ? had.last : u.last });
+  }
+  return [...by.values()].sort((a, b) => (b.last?.at ?? 0) - (a.last?.at ?? 0));
+}
+
+function rows(servers, live) {
+  return servers.map(s => {
+    const app = appOf(s, live.installed);
+    return { ...s, app, open: Boolean(app) && live.open.has(app), users: users(s, live) };
+  }).sort((a, b) => b.users.length - a.users.length || Number(b.open) - Number(a.open) || a.name.localeCompare(b.name));
+}
+
+const host = (url) => (url ?? "").replace(/^\w+:\/\//, "").split("/")[0];
+
+// An agent that called a server this recently is working in its app now.
+const DRIVING = 120000;
+const driving = (u) => Boolean(u.last) && Date.now() - u.last.at < DRIVING;
+
+function ago(ms) {
+  const m = Math.floor((Date.now() - ms) / 60000);
+  if (m < 1) return "now";
+  if (m < 60) return `${m}m`;
+  return m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+}
+
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
+const short = (s) => s.length > 22 ? `${s.slice(0, 21)}…` : s;
+
+const dot = (color, pulse) => div().w(8).h(8).flex_none().rounded_full().bg(color)
+  .when(pulse, el => el.loop("opacity", { from: 0.35, to: 1, period: 1200 }));
+
+const SCREEN_RECORDING = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+
+export class McpTab {
+  constructor() {
+    this.servers = null;
+    this.rows = [];
+    this.failed = [];
+    this.acting = new Set();
+    // Window thumbnails: what shots.sh last said about each app.
+    this.thumbs = localStorage.getItem("mcpThumbs") !== "off";
+    this.shot = new Map();
+    this.ticks = 0;
+  }
+
+  // What each CLI is set up with: slow (it asks the CLIs), so on main.js's refresh.
+  load(cx) {
+    if (checking() || this.busy) return;
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      const failed = [];
+      const found = await Promise.all(SOURCES.map(([cli, read]) => read().then(list => [cli, list], () => (failed.push(cli), [cli, []]))));
+      this.servers = merge(found);
+      this.failed = failed;
+      // A refresh also tries the thumbnails again after macOS refused them.
+      this.denied = false;
+      await this.look(true);
+      this.busy = false;
+      cx.notify();
+    });
+  }
+
+  // What is running: quick, so on main.js's short timer.
+  tick(cx) {
+    if (checking() || this.busy || !this.servers) return;
+    cx.spawn(async (cx) => {
+      await this.look(++this.ticks % 2 === 0);
+      cx.notify();
+    });
+  }
+
+  async look(pictures) {
+    const live = await scan().catch(() => null);
+    if (!live) return;
+    this.rows = rows(this.servers, live);
+    if (!pictures || !this.thumbs || this.denied) return;
+    const apps = [...new Set(this.rows.filter(r => r.open).map(r => r.app))].map(app => ({
+      key: norm(appName(app)),
+      pids: [...live.procs.values()].filter(p => p.cmd.startsWith(`${app}/Contents/MacOS/`)).map(p => p.pid),
+    }));
+    this.shot = await shots(apps).catch(() => this.shot);
+    this.denied = [...this.shot.values()].some(s => s.state === "denied");
+  }
+
+  open(bundle, cx) {
+    cx.spawn(async () => {
+      const r = await exec("open", ["-a", bundle]).catch(e => ({ code: 1, stderr: String(e.message ?? e) }));
+      if (r.code !== 0) notify({ title: `Couldn't open ${appName(bundle)}`, body: r.stderr.trim(), level: "error" });
+    });
+  }
+
+  // A button: through the app's own MCP server, then say what happened.
+  act(r, action, cx) {
+    const key = `${r.key}:${action.id}`;
+    if (this.acting.has(key)) return;
+    this.acting.add(key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { notify({ title: await action.run(r), level: "success" }); }
+      catch (e) { notify({ title: `${appName(r.app)}: ${action.id} didn't work`, body: String(e.message ?? e), level: "error" }); }
+      this.acting.delete(key);
+      cx.notify();
+    });
+  }
+
+  // `width`: the panel's in window pixels, for the thumbnails; sizes here are
+  // in the person's zoom.
+  render(width) {
+    if (!this.servers) return empty("reading MCP servers…");
+    const apps = this.rows.filter(r => r.app), rest = this.rows.filter(r => !r.app);
+    const summary = [
+      `${this.rows.length} servers`,
+      `${this.rows.filter(r => r.users.length).length} running`,
+      `${new Set(apps.filter(r => r.open).map(r => r.app)).size} open`,
+    ].join(" · ");
+    return v_flex().gap(10)
+      .child(h_flex().gap(6).items_center()
+        .child(mono(summary, G.dim, 10).flex_1())
+        .child(pill("mcp-thumbs", "thumbs", G.cyan, this.thumbs)
+          .tooltip(`Thumbnails ${this.thumbs ? "on" : "off"}: a picture of each open app's window, every 10 seconds while this tab shows`)
+          .on_click((_e, cx) => {
+            this.thumbs = !this.thumbs;
+            localStorage.setItem("mcpThumbs", this.thumbs ? "on" : "off");
+            this.load(cx);
+            cx.notify();
+          }))
+        .child(pill("mcp-refresh", this.busy ? "…" : "↻", G.muted, false).tooltip("Read every CLI's servers again")
+          .on_click((_e, cx) => this.load(cx))))
+      .when(!this.rows.length, el => el.child(empty("no MCP servers set up")))
+      .when(this.thumbs && this.denied, el => el.child(card().gap(6)
+        .child(mono("Thumbnails need the Screen Recording permission: allow Herdr, restart it, then ↻.", G.amber, 10.5))
+        .child(h_flex().child(pill("mcp-allow", "open settings", G.amber, true)
+          .on_click(() => { exec("open", [SCREEN_RECORDING]).catch(() => {}); })))))
+      .when(apps.length > 0, el => el.child(card().gap(4)
+        .child(heading("desktop apps", mono("click to open", G.dim, 10)))
+        .children(apps.map(r => this.appRow(r, (width ?? 340) / (Number(settings().zoom) || 1) - 50)))))
+      .when(rest.length > 0, el => el.child(card().gap(4)
+        .child(heading("other servers", mono(String(rest.length), G.muted, 10.5)))
+        .children(rest.map(r => this.row(r)))))
+      .when(this.failed.length > 0, el => el.child(mono(`not read: ${this.failed.join(", ")}`, G.dim, 10)));
+  }
+
+  // "Claude Code · Codex (off)", and where each has it for the tooltip.
+  clis(r) { return r.clis.map(c => c.on ? c.cli : `${c.cli} (off)`).join(" · "); }
+  where(r) { return r.clis.map(c => `${c.cli}${c.where.length ? `: ${[...new Set(c.where)].join(", ")}` : ""}${c.on ? "" : " (off)"}`).join("\n"); }
+
+  // The app, whether an agent can reach it and who is in it now, its window,
+  // its buttons, and the server that drives it.
+  appRow(r, width) {
+    const n = r.users.length, name = appName(r.app), key = norm(name);
+    const drivers = r.users.filter(u => u.terminal && driving(u)).length;
+    const [color, state] = n && !r.open ? [G.amber, "app closed"]
+      : drivers > 1 ? [G.amber, `${drivers} at once`]
+      : drivers ? [G.phosphor, "in use"]
+      : n ? [G.phosphor, "loaded"]
+      : r.open ? [G.cyan, "app open"] : [G.dim, "idle"];
+    const shot = this.thumbs && r.open ? this.shot.get(key) : null;
+    const actions = r.open && r.command ? ACTIONS[key] ?? [] : [];
+    const open = (_e, cx) => this.open(r.app, cx);
+    return v_flex().gap(4).pt(4).border_t_1().border_color(G.track)
+      .child(h_flex().id(`mcp-${r.key}`).gap(9).items_start().px(6).py(5).rounded(10).cursor_pointer().hover(s => s.bg(G.glassHi))
+        .tooltip(`${r.open ? `Bring ${name} to the front` : `Open ${name}`}\n\n${[r.command, ...r.args].join(" ")}\n${this.where(r)}`)
+        .on_click(open)
+        .child(div().pt(5).child(dot(color, drivers > 0 && r.open)))
+        .child(v_flex().flex_1().min_w_0().gap(1)
+          .child(h_flex().gap(8).items_center()
+            .child(div().flex_1().min_w_0().truncate().text_size(12.5).text_color(G.ink).child(name))
+            .child(mono(state, color, 10).flex_none()))
+          .when(Boolean(shot?.title), el => el.child(mono(shot?.title ?? "", G.muted, 10).truncate()))
+          .child(mono(`${r.name} · ${this.clis(r)}`, G.dim, 10).truncate())))
+      .when(shot?.state === "ok" && shot.w > 0, el => el.child(div().id(`mcp-${r.key}-shot`).px(6).cursor_pointer().on_click(open)
+        .child(image(`${SHOTS}/${key}.jpg`).w(width - 12).h(Math.round((width - 12) * shot.h / shot.w)).rounded(8))))
+      .when(actions.length > 0, el => el.child(h_flex().gap(5).pl(23).children(actions.map(a => {
+        const busy = this.acting.has(`${r.key}:${a.id}`);
+        return pill(`mcp-${r.key}-do-${a.id}`, busy ? "…" : a.label, G.phosphor, busy).tooltip(a.tip)
+          .on_click((_e, cx) => this.act(r, a, cx));
+      }))))
+      .when(drivers > 1, el => el.child(mono(`⚠ ${drivers} agents are working in ${name} at the same time`, G.amber, 10).pl(23)))
+      .when(n > 0, el => el.child(this.users(r)));
+  }
+
+  row(r) {
+    const n = r.users.length;
+    const what = r.command ? basename(needle(r) ?? r.command) : host(r.url);
+    return v_flex().gap(3).pt(4).border_t_1().border_color(G.track)
+      .child(h_flex().id(`mcp-${r.key}`).gap(9).items_start().px(6).py(5).rounded(10).hover(s => s.bg(G.glass))
+        .tooltip(`${r.command ? [r.command, ...r.args].join(" ") : r.url}\n${this.where(r)}`)
+        .child(div().pt(5).child(dot(n ? G.phosphor : G.dim, r.users.some(driving))))
+        .child(v_flex().flex_1().min_w_0().gap(1)
+          .child(h_flex().gap(8).items_center()
+            .child(div().flex_1().min_w_0().truncate().text_size(12.5).text_color(G.ink).child(r.name))
+            .child(mono(n ? "running" : r.command ? "idle" : "remote", n ? G.phosphor : G.dim, 10).flex_none()))
+          .child(mono([what, this.clis(r)].filter(Boolean).join(" · "), G.dim, 10).truncate())))
+      .when(n > 0, el => el.child(this.users(r)));
+  }
+
+  // Who called the server and when (click to go to that agent). Having a copy
+  // running says little, every session starts one: those are only counted.
+  users(r) {
+    const byAddress = new Map(terminals().map(t => [t.address, t]));
+    const name = (u) => {
+      const t = byAddress.get(u.terminal);
+      return u.terminal ? t?.name || short(clean(t?.title)) || u.terminal : u.app;
+    };
+    const called = r.users.filter(u => u.last), quiet = r.users.filter(u => !u.last);
+    return h_flex().flex_wrap().items_center().gap(5).pl(23).pb(2)
+      .children(called.map(u => pill(`mcp-${r.key}-${u.key}`, `${name(u)} · ${ago(u.last.at)}`, driving(u) ? G.phosphor : G.cyan, driving(u))
+        .tooltip(`Last call: ${u.last.tool}, ${new Date(u.last.at).toLocaleTimeString()}\nClick to go to this agent (${u.terminal}).`)
+        .on_click(() => run("agent.focus", { terminal: u.terminal }))))
+      .when(quiet.length > 0, el => el.child(div().id(`mcp-${r.key}-quiet`)
+        .tooltip(`Have it loaded, with no call seen lately (calls are read from Claude Code's transcripts only):\n${quiet.map(u => `${name(u)}${u.n > 1 ? ` ×${u.n}` : ""}`).join("\n")}`)
+        .child(mono(`${called.length ? "+" : ""}${quiet.length} loaded, not calling`, G.dim, 10))));
+  }
+}

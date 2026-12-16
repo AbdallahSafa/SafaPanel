@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 92">
+  <defs>
+    <linearGradient id="desk" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b2a44"/>
+      <stop offset="1" stop-color="#0a0e18"/>
+    </linearGradient>
+  </defs>
+  <rect width="144" height="92" rx="8" fill="url(#desk)"/>
+  <g fill="white" opacity=".4">
+    <rect x="6" y="6" width="20" height="5" rx="2"/>
+    <path d="M7 19h15v2H7zm0 6h17v2H7zm0 6h12v2H7zm0 12h15v2H7zm0 6h17v2H7z"/>
+  </g>
+  <rect x="31" y="14" width="70" height="72" rx="5" fill="#05080f" opacity=".55" stroke="white" stroke-opacity=".14"/>
+  <path fill="#7dffb0" opacity=".8" d="M36 21h22v2H36zm0 6h30v2H36zm0 6h18v2H36z"/>
+  <rect x="105" y="6" width="34" height="80" rx="6" fill="white" fill-opacity=".09" stroke="white" stroke-opacity=".22"/>
+  <rect x="108" y="10" width="28" height="5" rx="2.5" fill="white" opacity=".16"/>
+  <rect x="108" y="19" width="28" height="18" rx="3" fill="white" opacity=".08"/>
+  <path fill="#7dffb0" d="M110 22h10v2h-10z"/>
+  <path fill="#ffc46b" d="M110 31h18v2h-18z"/>
+  <rect x="108" y="40" width="28" height="18" rx="3" fill="white" opacity=".08"/>
+  <path fill="#7ad7ff" d="M110 43h14v2h-14z"/>
+  <path fill="white" opacity=".35" d="M110 52h20v2h-20z"/>
+</svg>

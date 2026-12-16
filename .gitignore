@@ -1,0 +1,10 @@
+# Herdr auto-generated editor support files
+mods/*/*.d.ts
+mods/*/jsconfig.json
+
+# Local runtime / SQLite / OS files
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+node_modules/

@@ -1,0 +1,68 @@
+// Shared look: dark glass cards with retro-terminal type.
+import { div } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+
+export const MONO = "JetBrains Mono";
+
+// The panel brings its own palette: the glass look is the point, so it
+// doesn't follow the theme.
+export const G = {
+  ink: "#eaf2ff",
+  muted: "#a3b2c9",
+  dim: "#7f8ba1",
+  base: "#0c122047",
+  rim: "#ffffff30",
+  glass: "#ffffff0f",
+  glassHi: "#ffffff1f",
+  line: "#ffffff26",
+  lineHi: "#ffffff4d",
+  track: "#ffffff14",
+  phosphor: "#7dffb0",
+  amber: "#ffc46b",
+  cyan: "#7ad7ff",
+  red: "#ff7a8a",
+  violet: "#b79bff",
+  pink: "#ff9ed8",
+};
+
+export const card = () => v_flex().p(12).gap(8).rounded(16).border_1().border_color(G.line).bg(G.glass);
+
+// "▸ SECTION" in phosphor mono, with an optional element on the right.
+export const heading = (text, right) => h_flex().items_center().gap(6)
+  .font_family(MONO).text_size(10.5).text_color(G.phosphor)
+  .child(div().child("▸"))
+  .child(div().flex_1().truncate().child(text.toUpperCase()))
+  .when(Boolean(right), el => el.child(right));
+
+export const mono = (text, color = G.muted, size = 11) =>
+  div().font_family(MONO).text_size(size).text_color(color).child(text);
+
+export const pill = (id, text, color, on) => h_flex().id(id).h(22).px(9).items_center().rounded_full()
+  .border_1().border_color(on ? color : G.line).bg(on ? `${color}26` : G.glass)
+  .font_family(MONO).text_size(10.5).text_color(on ? color : G.muted)
+  .cursor_pointer().hover(s => s.bg(G.glassHi)).child(text);
+
+// A glass track with a glowing fill, `frac` in 0..1.
+export const meter = (frac, color) => {
+  const f = Math.max(0.005, Math.min(1, frac || 0));
+  return h_flex().h(6).w_full().rounded_full().bg(G.track).overflow_hidden()
+    .child(div().h(6).flex_grow(f * 1000).rounded_full().bg(color))
+    .child(div().h(6).flex_grow((1 - f) * 1000));
+};
+
+const BLOCKS = "▁▂▃▄▅▆▇█";
+export const spark = (values) => {
+  const max = Math.max(...values, 1);
+  return values.map(v => BLOCKS[Math.min(7, Math.floor((v / max) * 7.999))]).join("");
+};
+
+export const tokens = (n) => {
+  if (!n) return "0";
+  for (const [unit, size] of [["B", 1e9], ["M", 1e6], ["K", 1e3]])
+    if (n >= size) return `${(n / size).toFixed(n >= size * 100 ? 0 : 1)}${unit}`;
+  return String(n);
+};
+
+export const empty = (text) => div().py(18).text_center().font_family(MONO).text_size(11).text_color(G.dim).child(text);
+
+export const basename = (path) => (path ?? "").replace(/\/+$/, "").split("/").pop() || "~";
