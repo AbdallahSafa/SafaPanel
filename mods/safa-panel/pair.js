@@ -21,6 +21,27 @@ const HUB_SNIPPET = "safa-hub --init && safa-hub";
 // Longest message body typed into a terminal by DELIVER; the agent can read the rest with mesh_inbox.
 const DELIVER_MAX = 8000;
 
+const configPath = () => `${home()}/.config/safa-mesh/config.json`;
+
+// The macOS Keychain CLI. Where it can't be run (Windows, Linux) the result says
+// `missing`, and the token is kept in the config file instead.
+const keychain = (args) => exec("security", args)
+  .catch(e => ({ code: -1, stdout: "", stderr: String(e), missing: true }));
+
+// ~/.config/safa-mesh/config.json, shared with safa-mcp: `{}` when absent or malformed.
+async function readMeshConfig() {
+  const raw = await readTextFile(configPath()).catch(() => null);
+  let cfg = {};
+  if (raw) { try { cfg = JSON.parse(raw) ?? {}; } catch { cfg = {}; } }
+  return { raw, cfg: typeof cfg === "object" && !Array.isArray(cfg) ? cfg : {} };
+}
+
+async function writeMeshConfig(change) {
+  const { raw, cfg } = await readMeshConfig();
+  await mkdir(`${home()}/.config/safa-mesh`, { recursive: true });
+  await writeTextFile(configPath(), `${JSON.stringify(change(cfg), null, 2)}\n`, raw);
+}
+
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
 
 // "#a-very-long-channel-name" → "#a-very-long-chan…": pills don't wrap at 380px.
@@ -114,6 +135,7 @@ export class PairTab {
     this.url = (localStorage.getItem("mesh.url") || "").replace(/\/+$/, "");
     this.user = (localStorage.getItem("mesh.user") || basename(home()) || "user").replace(/[\s/,]+/g, "-") || "user";
     this.token = undefined; // undefined: unread, null: none saved, string: loaded
+    this.tokenInFile = false; // no Keychain on this machine: the token lives in config.json
     this.selectedChannel = localStorage.getItem("mesh.channel") || null;
 
     this.conn = "disconnected"; // live | polling | connecting | offline | disconnected
@@ -240,10 +262,13 @@ export class PairTab {
     this.started = true;
     cx.spawn(async (cx) => {
       // Read token from macOS Keychain first.
-      const r = await exec("security", ["find-generic-password", ...KEYCHAIN_ARGS, "-w"])
-        .catch(e => ({ code: -1, stdout: "", stderr: String(e) }));
+      const r = await keychain(["find-generic-password", ...KEYCHAIN_ARGS, "-w"]);
+      const saved = await readMeshConfig();
+      this.tokenInFile = Boolean(r.missing);
       if (r.code === 0 && r.stdout.trim()) {
         this.token = r.stdout.trim();
+      } else if (r.missing) {
+        this.token = (typeof saved.cfg.token === "string" && saved.cfg.token.trim()) || null;
       } else {
         this.token = null;
         if (r.code !== 44 && r.code !== 0) {
@@ -252,21 +277,16 @@ export class PairTab {
       }
       // If no URL saved yet, opportunistically prefill URL & user from ~/.config/safa-mesh/config.json.
       if (!this.url) {
-        const rawCfg = await readTextFile(`${home()}/.config/safa-mesh/config.json`).catch(() => null);
-        if (rawCfg) {
-          try {
-            const cfg = JSON.parse(rawCfg);
-            if (cfg.url && typeof cfg.url === "string") {
-              this.url = cfg.url.replace(/\/+$/, "");
-              this.urlInput.set_value(this.url);
-              localStorage.setItem("mesh.url", this.url);
-            }
-            if (cfg.user && typeof cfg.user === "string" && !localStorage.getItem("mesh.user")) {
-              this.user = cfg.user.trim() || this.user;
-              this.userInput.set_value(this.user);
-              localStorage.setItem("mesh.user", this.user);
-            }
-          } catch { /* ignore malformed config */ }
+        const cfg = saved.cfg;
+        if (cfg.url && typeof cfg.url === "string") {
+          this.url = cfg.url.replace(/\/+$/, "");
+          this.urlInput.set_value(this.url);
+          localStorage.setItem("mesh.url", this.url);
+        }
+        if (cfg.user && typeof cfg.user === "string" && !localStorage.getItem("mesh.user")) {
+          this.user = cfg.user.trim() || this.user;
+          this.userInput.set_value(this.user);
+          localStorage.setItem("mesh.user", this.user);
         }
       }
       if (this.configured()) {
@@ -633,27 +653,27 @@ export class PairTab {
         if (!health.ok) throw new Error(`Health check failed (HTTP ${health.status})`);
         await this.api("GET", "/api/channels?include_archived=0", undefined, { url, token });
         if (typedToken) {
-          const r = await exec("security", ["add-generic-password", "-U", ...KEYCHAIN_ARGS, "-w", token])
-            .catch(e => ({ code: 1, stderr: String(e) }));
-          if (r.code !== 0) throw new Error(`Keychain: ${r.stderr?.trim() || `exit ${r.code}`}`);
+          const r = await keychain(["add-generic-password", "-U", ...KEYCHAIN_ARGS, "-w", token]);
+          this.tokenInFile = Boolean(r.missing);
+          if (r.code !== 0 && !r.missing) throw new Error(`Keychain: ${r.stderr?.trim() || `exit ${r.code}`}`);
+        }
+        // Mirror url + user into ~/.config/safa-mesh/config.json so safa-mcp picks them up.
+        // The token goes there only without a Keychain, or to keep one already there
+        // current: safa-mcp and safa-hub read the file's token first.
+        try {
+          await writeMeshConfig(prev => ({
+            ...prev, url, user,
+            ...(this.tokenInFile || typeof prev.token === "string" ? { token } : {}),
+          }));
+        } catch (e) {
+          // Non-fatal with a Keychain: it and localStorage hold everything the panel needs.
+          if (this.tokenInFile) throw new Error(`couldn't save the token to ${configPath()}: ${e?.message ?? e}`);
         }
         this.url = url;
         this.user = user;
         this.token = token;
         localStorage.setItem("mesh.url", url);
         localStorage.setItem("mesh.user", user);
-        // Mirror url + user (never token) into ~/.config/safa-mesh/config.json so safa-mcp picks it up automatically.
-        try {
-          const cfgDir = `${home()}/.config/safa-mesh`;
-          const cfgPath = `${cfgDir}/config.json`;
-          await mkdir(cfgDir, { recursive: true });
-          const rawPrev = await readTextFile(cfgPath).catch(() => null);
-          let prev = {};
-          if (rawPrev) { try { prev = JSON.parse(rawPrev) ?? {}; } catch { prev = {}; } }
-          const next = { ...prev, url, user };
-          if (typedToken) delete next.token;
-          await writeTextFile(cfgPath, `${JSON.stringify(next, null, 2)}\n`, rawPrev);
-        } catch { /* non-fatal: localStorage + Keychain still saved */ }
         this.tokenInput.set_value("");
         this.showSettings = false;
         this.configError = null;
@@ -688,9 +708,11 @@ export class PairTab {
     this.publishKnownChannels();
     cx.notify();
     cx.spawn(async (cx) => {
-      const r = await exec("security", ["delete-generic-password", ...KEYCHAIN_ARGS]).catch(e => ({ code: -1, stderr: String(e) }));
+      const r = await keychain(["delete-generic-password", ...KEYCHAIN_ARGS]);
+      if (r.missing) {
+        await writeMeshConfig(({ token: _dropped, ...rest }) => rest).catch(() => {});
       // 44: nothing was saved, which is fine.
-      if (r.code !== 0 && r.code !== 44) this.configError = `Keychain: ${r.stderr?.trim() || `exit ${r.code}`}`;
+      } else if (r.code !== 0 && r.code !== 44) this.configError = `Keychain: ${r.stderr?.trim() || `exit ${r.code}`}`;
       cx.notify();
     });
   }
@@ -1110,7 +1132,9 @@ export class PairTab {
       .child(heading(isEdit ? "Hub Settings" : "Connect Safa Mesh",
         isEdit ? pill("mesh-cfg-close", "CLOSE", G.muted, false).on_click((_e, cx) => { this.showSettings = false; this.configError = null; cx.notify(); }) : null))
       .child(div().text_size(11.5).text_color(G.muted).child(
-        "Connect to your private Tailscale Safa Mesh hub. Your bearer token is stored in macOS Keychain (never in localStorage)."))
+        this.tokenInFile
+          ? "Connect to your private Tailscale Safa Mesh hub. Your bearer token is stored in ~/.config/safa-mesh/config.json (this machine has no macOS Keychain)."
+          : "Connect to your private Tailscale Safa Mesh hub. Your bearer token is stored in macOS Keychain (never in localStorage)."))
       .child(v_flex().gap(4)
         .child(mono("HUB URL", G.dim, 9.5))
         .child(field(this.urlInput)))
@@ -1124,7 +1148,7 @@ export class PairTab {
         .child(pill("mesh-connect", this.busy ? "CONNECTING…" : (isEdit ? "SAVE & RECONNECT" : "CONNECT"), G.phosphor, true)
           .on_click((_e, cx) => this.saveConfig(cx)))
         .when(isEdit, el => el.child(pill("mesh-forget", "FORGET TOKEN", G.red, false)
-          .tooltip("Remove token from macOS Keychain and disconnect")
+          .tooltip(this.tokenInFile ? "Remove token from config.json and disconnect" : "Remove token from macOS Keychain and disconnect")
           .on_click((_e, cx) => this.forgetToken(cx)))))
       .when(Boolean(this.configError), el => el.child(mono(this.configError, G.red, 10.5)))
       .child(v_flex().gap(4).pt(4).border_t_1().border_color(G.line)

@@ -100,7 +100,8 @@ unexpected prompts into running terminals.
    - Paste the Hub URL, your handle (e.g. `safa`), and the bearer token.
    - The token is stored in the macOS Keychain (service `safa-mesh-token`,
      account `safa-panel`), and `~/.config/safa-mesh/config.json` stores the URL
-     and handle for `safa-mcp`.
+     and handle for `safa-mcp`. On Windows and Linux there is no Keychain, so
+     the token is kept in that config file too.
    - Create a channel (e.g. `auth-refactor`), then link only the specific agents
      you want participating from **AGENTS → `+PAIR`**.
 

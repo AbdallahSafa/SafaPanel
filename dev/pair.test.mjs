@@ -82,6 +82,35 @@ describe("PAIR tab", () => {
     assert.equal(tab.selectedChannel, CH);
   });
 
+  it("keeps the token in config.json where there is no Keychain (Windows, Linux)", async () => {
+    fake.noKeychain = true;
+    await connect();
+    const cfgPath = path.join(fake.home, ".config/safa-mesh/config.json");
+    assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, "utf8")), { url, user: "safa", token: TOKEN });
+    assert.equal(tab.configError, null);
+
+    // A restarted panel finds it again.
+    tab.close();
+    tab = new PairTab();
+    tab.start(cx);
+    await until(() => tab.conn === "live", "reconnect from the saved file");
+
+    click(tab, "mesh-settings", cx);
+    click(tab, "mesh-forget", cx);
+    await until(() => !("token" in JSON.parse(fs.readFileSync(cfgPath, "utf8"))), "token removed from the file");
+    assert.equal(tab.configured(), false);
+  });
+
+  it("keeps a token already in config.json current (the hub host reads it there)", async () => {
+    const cfgPath = path.join(fake.home, ".config/safa-mesh/config.json");
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify({ url: "http://127.0.0.1:1", user: "safa", token: "old" }));
+    localStorage.setItem("mesh.url", "http://127.0.0.1:1");
+    await connect();
+    assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).token, TOKEN);
+    assert.equal(fake.keychain.get(KEY), TOKEN);
+  });
+
   it("rejects a wrong token without saving it", async () => {
     tab = new PairTab();
     cx = makeCx();

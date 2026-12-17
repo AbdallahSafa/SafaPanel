@@ -9,6 +9,7 @@ export const fake = {
   terminals: [],   // { address, state, name, title, status, labels, program }
   panes: [],       // { terminal, branch }
   keychain: new Map(), // "account/service" → secret
+  noKeychain: false,   // true: `security` can't be run, as on Windows and Linux
   hcCalls: [],     // argv of every hc() call
   hcResult: () => ({ code: 0, stdout: "", stderr: "" }),
   runs: [],        // [command, args]
@@ -18,6 +19,7 @@ export const fake = {
     this.terminals = [];
     this.panes = [];
     this.keychain.clear();
+    this.noKeychain = false;
     this.hcCalls = [];
     this.hcResult = () => ({ code: 0, stdout: "", stderr: "" });
     this.runs = [];
@@ -30,6 +32,7 @@ const flag = (args, name) => { const i = args.indexOf(name); return i >= 0 ? arg
 
 // Only `security` (the macOS Keychain CLI) is emulated; nothing is really executed.
 export async function exec(cmd, args = []) {
+  if (cmd === "security" && fake.noKeychain) throw new Error("`herdr.exec`: cannot run security: program not found");
   if (cmd !== "security") return { code: 127, stdout: "", stderr: `dev stub: ${cmd} not emulated` };
   const key = `${flag(args, "-a")}/${flag(args, "-s")}`;
   switch (args[0]) {
