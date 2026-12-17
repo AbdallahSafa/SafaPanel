@@ -8,3 +8,6 @@ mods/*/jsconfig.json
 *.db-shm
 .DS_Store
 node_modules/
+
+# dev/pair-dev.mjs hub database and token
+dev/.state/
