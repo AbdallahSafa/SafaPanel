@@ -660,6 +660,13 @@ const COMMANDS = {
   scan: () => ({ platform: process.platform, ...processes(), calls: calls() }),
   shots,                                          // <out-dir> key=pids... → shots.sh's lines
   open,                                           // <url> | <app> app
+  mkdir: ([dir]) => { fs.mkdirSync(dir, { recursive: true }); return {}; },   // a folder and its parents
+  write: ([file, text]) => {                      // a private file, replaced in one step
+    const part = `${file}.${process.pid}.part`;
+    fs.writeFileSync(part, text, { mode: 0o600 });
+    fs.renameSync(part, file);
+    return {};
+  },
   run: passthrough,                               // <cli> [args...]
 };
 

@@ -1,10 +1,10 @@
 // Where the panel keeps an API key: the macOS Keychain, or, on systems without
 // one (Windows, Linux), ~/.config/safa-panel/secrets.json.
-import { mkdir } from "fs/promises";
-import { exec, home, readTextFile, writeTextFile } from "herdr";
+import { exec, home, readTextFile } from "herdr";
+import { makeDir, inHome, saveText } from "./host.js";
 
-const dir = () => `${home()}/.config/safa-panel`;
-const file = () => `${dir()}/secrets.json`;
+const dir = () => inHome(home(), ".config", "safa-panel");
+const file = () => inHome(home(), ".config", "safa-panel", "secrets.json");
 const slot = (service, account) => `${service}/${account}`;
 
 // `missing`: the `security` program can't be run here.
@@ -20,8 +20,8 @@ async function readFile() {
 async function editFile(change) {
   const { raw, all } = await readFile();
   change(all);
-  await mkdir(dir(), { recursive: true });
-  await writeTextFile(file(), `${JSON.stringify(all, null, 2)}\n`, raw);
+  await makeDir(dir());
+  await saveText(file(), `${JSON.stringify(all, null, 2)}\n`, raw);
 }
 
 // {value, inFile}: value is null when nothing is saved. Throws when the Keychain refuses.

@@ -34,6 +34,8 @@ const flag = (args, name) => { const i = args.indexOf(name); return i >= 0 ? arg
 // Only `security` (the macOS Keychain CLI) is emulated; nothing is really executed.
 export async function exec(cmd, args = []) {
   if (cmd === "security" && fake.noKeychain) throw new Error("`herdr.exec`: cannot run security: program not found");
+  // host.mjs's mkdir is the one host command that is really carried out.
+  if (cmd === "node" && args[1] === "mkdir") { fs.mkdirSync(args[2], { recursive: true }); return { code: 0, stdout: "{}", stderr: "" }; }
   if (cmd !== "security") return { code: 127, stdout: "", stderr: `dev stub: ${cmd} not emulated` };
   const key = `${flag(args, "-a")}/${flag(args, "-s")}`;
   switch (args[0]) {

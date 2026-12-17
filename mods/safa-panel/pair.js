@@ -3,11 +3,11 @@
 import { Buffer } from "buffer";
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { mkdir } from "fs/promises";
 import { exec, hc, terminals, panes, spaces, run, home, checking, notify, readTextFile, writeTextFile, shared, setShared } from "herdr";
 import { WebSocket } from "websocket";
 import { G, MONO, section, mono, pill, empty, basename, hint } from "./ui.js";
 import { ROLES, meshOf } from "./agents.js";
+import { makeDir, inHome, saveText } from "./host.js";
 import { CLI_NAME, agentClis, defaultCli, launchAgent } from "./launch.js";
 
 const KEYCHAIN_SERVICE = "safa-mesh-token";
@@ -39,7 +39,7 @@ function stored(key, fallback) {
 // An agent's terminal, not a plain shell or a server someone started.
 const isAgent = (t) => Boolean(t.program?.agent || t.status);
 
-const configPath = () => `${home()}/.config/safa-mesh/config.json`;
+const configPath = () => inHome(home(), ".config", "safa-mesh", "config.json");
 
 // The macOS Keychain CLI. Where it can't be run (Windows, Linux) the result says
 // `missing`, and the token is kept in the config file instead.
@@ -56,8 +56,8 @@ async function readMeshConfig() {
 
 async function writeMeshConfig(change) {
   const { raw, cfg } = await readMeshConfig();
-  await mkdir(`${home()}/.config/safa-mesh`, { recursive: true });
-  await writeTextFile(configPath(), `${JSON.stringify(change(cfg), null, 2)}\n`, raw);
+  await makeDir(inHome(home(), ".config", "safa-mesh"));
+  await saveText(configPath(), `${JSON.stringify(change(cfg), null, 2)}\n`, raw);
 }
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
