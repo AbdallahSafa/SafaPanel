@@ -2,7 +2,8 @@
 # Thumbnails of app windows for the MCP tab.
 # usage: shots.sh <out-dir> <key>=<pid>[,<pid>...]...
 # Prints one line per key: key, ok | denied | none, then the window's width,
-# height and title. "denied": macOS refused the capture, which is what happens
+# height and title. "denied": no picture came out, which is what happens while
+# the screen is locked or asleep, and always
 # until Herdr has the Screen Recording permission.
 out=$1; shift
 mkdir -p "$out"

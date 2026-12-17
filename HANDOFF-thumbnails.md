@@ -1,6 +1,10 @@
 # Handoff: MCP tab window thumbnails
 
-**Update: fixed.** `screencapture` could not write a dot-named file and still exited 0; `shots.sh` now captures to a temp folder and only reports `ok` when the image exists. Real jpgs are now written to `mods/safa-panel-shots/`. Still to do: step 4 below (save / play buttons untested), and confirm the pictures refresh in the panel.
+**Update: fixed.** `screencapture` could not write a dot-named file and still exited 0; `shots.sh` now captures to a temp folder and only reports `ok` when the image exists. Real pictures of the Studio and Blender windows are written to `mods/safa-panel-shots/`.
+
+Captures also fail while the Mac's screen is locked or asleep (seen 03:30, `CGSSessionScreenIsLocked`), so the tab keeps the last good picture, marks it "as of Nm ago" and keeps retrying; the permission hint shows only when no picture has ever been taken.
+
+Still to do: look at the panel once with the screen unlocked to confirm the picture shows and refreshes; step 4 below (save / play buttons untested). Studio's viewport is dark in a capture while its window is covered: Studio stops drawing then.
 
 The notes below describe the state before the fix.
 

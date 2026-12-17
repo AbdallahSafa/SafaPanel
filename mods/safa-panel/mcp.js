@@ -196,9 +196,11 @@ export class McpTab {
     this.rows = [];
     this.failed = [];
     this.acting = new Set();
-    // Window thumbnails: what shots.sh last said about each app.
+    // Window thumbnails: each app's last good picture ({w, h, title, at}).
+    // A capture also fails while the screen is locked or asleep, so a miss
+    // keeps the old picture; only never having had one points at the permission.
     this.thumbs = localStorage.getItem("mcpThumbs") !== "off";
-    this.shot = new Map();
+    try { this.shot = new Map(JSON.parse(localStorage.getItem("mcpShots") ?? "[]")); } catch { this.shot = new Map(); }
     this.ticks = 0;
   }
 
@@ -211,8 +213,6 @@ export class McpTab {
       const found = await Promise.all(SOURCES.map(([cli, read]) => read().then(list => [cli, list], () => (failed.push(cli), [cli, []]))));
       this.servers = merge(found);
       this.failed = failed;
-      // A refresh also tries the thumbnails again after macOS refused them.
-      this.denied = false;
       await this.look(true);
       this.busy = false;
       cx.notify();
@@ -232,13 +232,15 @@ export class McpTab {
     const live = await scan().catch(() => null);
     if (!live) return;
     this.rows = rows(this.servers, live);
-    if (!pictures || !this.thumbs || this.denied) return;
+    if (!pictures || !this.thumbs) return;
     const apps = [...new Set(this.rows.filter(r => r.open).map(r => r.app))].map(app => ({
       key: norm(appName(app)),
       pids: [...live.procs.values()].filter(p => p.cmd.startsWith(`${app}/Contents/MacOS/`)).map(p => p.pid),
     }));
-    this.shot = await shots(apps).catch(() => this.shot);
-    this.denied = [...this.shot.values()].some(s => s.state === "denied");
+    const taken = await shots(apps).catch(() => new Map());
+    for (const [key, shot] of taken) if (shot.state === "ok") this.shot.set(key, { ...shot, at: Date.now() });
+    this.denied = !this.shot.size && [...taken.values()].some(s => s.state === "denied");
+    if ([...taken.values()].some(s => s.state === "ok")) localStorage.setItem("mcpShots", JSON.stringify([...this.shot]));
   }
 
   open(bundle, cx) {
@@ -327,8 +329,10 @@ export class McpTab {
             .child(mono(state, color, 10).flex_none()))
           .when(Boolean(shot?.title), el => el.child(mono(shot?.title ?? "", G.muted, 10).truncate()))
           .child(mono(`${r.name} · ${this.clis(r)}`, G.dim, 10).truncate())))
-      .when(shot?.state === "ok" && shot.w > 0, el => el.child(div().id(`mcp-${r.key}-shot`).px(6).cursor_pointer().on_click(open)
-        .child(image(`${SHOTS}/${key}.jpg`).w(width - 12).h(Math.round((width - 12) * shot.h / shot.w)).rounded(8))))
+      .when(Boolean(shot) && shot.w > 0, el => el.child(v_flex().id(`mcp-${r.key}-shot`).px(6).gap(2).cursor_pointer().on_click(open)
+        .child(image(`${SHOTS}/${key}.jpg`).w(width - 12).h(Math.round((width - 12) * shot.h / shot.w)).rounded(8))
+        // Older than a few captures: the window couldn't be pictured since.
+        .when(Date.now() - shot.at > 45000, el => el.child(mono(`as of ${ago(shot.at)} ago`, G.dim, 10)))))
       .when(actions.length > 0, el => el.child(h_flex().gap(5).pl(23).children(actions.map(a => {
         const busy = this.acting.has(`${r.key}:${a.id}`);
         return pill(`mcp-${r.key}-do-${a.id}`, busy ? "…" : a.label, G.phosphor, busy).tooltip(a.tip)
