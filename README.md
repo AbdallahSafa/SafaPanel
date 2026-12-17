@@ -176,9 +176,15 @@ every tab, and stays folded across restarts.
     channel's orchestrator. **▾** lists the agent CLIs found on this machine
     and sets the default. Without a hub the agent still starts, with the issues
     in its first message.
-- Partners see the new channel in PAIR with a **JOIN** button, and a channel
-  none of your agents is in offers a pill per agent to link one.
-- Linear itself is only read: nothing here changes an issue.
+- **START WITH …** also moves the issues to their team's In Progress state in
+  Linear (ones already under way or done are left alone). That is the only
+  change the panel makes to Linear; CHANNEL ONLY and JOIN make none. A key
+  without write access still starts the agent and says the move failed.
+- Partners get a **JOIN** button for the channel in PAIR, and on the issue's own
+  row in their LINEAR tab (a channel counts as an issue's when it is named like
+  one and lists the issue in its description). JOIN opens the channel and asks
+  which agent to put in it: a new one (the START WITH default first), or one
+  already running on that machine that knows the work.
 
 ## Linear key
 

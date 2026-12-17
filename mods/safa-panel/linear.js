@@ -3,8 +3,9 @@
 // keychain (on Windows and Linux, which have none, in secrets.js's file).
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { spaces, terminals, checking, run } from "herdr";
-import { openUrl, hostJson } from "./host.js";
+import { spaces, checking, run } from "herdr";
+import { openUrl } from "./host.js";
+import { CLI_NAME, agentClis, defaultCli, launchAgent } from "./launch.js";
 import { readSecret, writeSecret, deleteSecret } from "./secrets.js";
 import { G, MONO, section, mono, pill, empty, hint } from "./ui.js";
 
@@ -30,11 +31,14 @@ const ISSUE = `query ($id: String!) { issue(id: $id) {
   comments(first: 5) { nodes { body createdAt user { displayName } } } } }`;
 // What a work channel's notes need of several issues at once.
 const DETAILS = `query ($ids: [ID!]) { issues(first: 50, filter: { id: { in: $ids } }) {
-  nodes { id identifier title url description priorityLabel state { name } assignee { displayName } } } }`;
+  nodes { id identifier title url description priorityLabel state { name type } assignee { displayName }
+    team { id states { nodes { id name type position } } } } } }`;
+// The one change made to Linear: an issue START put an agent on goes to In Progress.
+const MOVE = `mutation ($id: String!, $state: String!) { issueUpdate(id: $id, input: { stateId: $state }) {
+  success issue { identifier state { name type } } } }`;
+// States an issue is moved on from; one already under way or finished stays put.
+const NOT_STARTED = ["triage", "backlog", "unstarted"];
 
-// The agent CLIs START can launch, when they are on this machine's PATH.
-const CLIS = [["claude", "Claude Code"], ["codex", "Codex"], ["agy", "Antigravity"], ["grok", "Grok"], ["gemini", "Gemini"], ["opencode", "opencode"], ["pi", "pi"]];
-const CLI_NAME = new Map(CLIS);
 // Lines of an opened issue's description shown before "… the rest in Linear".
 const BODY_LINES = 60;
 
@@ -69,11 +73,14 @@ function task(issues, channel) {
     return `You are the orchestrator for this work in Safa Mesh channel #${channel}.\n\nLinear issues:\n${list}\n\n`
       + `Each issue's full text is pinned in the channel's shared context (mesh_context_list, then mesh_context_read with the issue id as key, e.g. "${issues[0].identifier.toLowerCase()}"). `
       + "Read them, then plan: split the work into tasks, write the plan to shared context (mesh_context_write), see who is linked (mesh_roster), hand tasks out with mesh_send, and have each agent mesh_claim what it works on. "
-      + "Other people's agents may join this channel: check mesh_inbox and the roster as you go. Linear is read-only here: don't change the issues. Start by summarising the issues and your proposed split.";
+      + "Other people's agents may join this channel: check mesh_inbox and the roster as you go. The panel has moved the issues to In Progress; leave Linear itself alone. Start by summarising the issues and your proposed split.";
   }
   const full = issues.map(i => `## ${i.identifier} ${i.title}\n${i.url}\n\n${(i.description ?? "").trim().slice(0, 4000) || "(no description)"}`).join("\n\n");
-  return `You are the orchestrator for these Linear issues. Read them, propose how to split the work, then start on it. Linear is read-only here: don't change the issues.\n\n${full}`;
+  return `You are the orchestrator for these Linear issues. Read them, propose how to split the work, then start on it. The panel has moved them to In Progress; leave Linear itself alone.\n\n${full}`;
 }
+
+// What a channel made by START is called: a team key, then issue numbers.
+const WORK_ID = /^[a-z][a-z0-9]*-\d/;
 
 const when = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString(undefined, { month: "short", day: "numeric" }); };
 
@@ -107,9 +114,8 @@ export class LinearTab {
     this.selected = new Map();
     this.expanded = null;
     this.details = {};
-    // Agent CLIs on PATH (null: not looked yet), and the one START uses.
+    // Agent CLIs on PATH (null: not looked yet).
     this.clis = null;
-    this.agent = localStorage.getItem("linear.agent") || "";
     // {account, name, slug}: the keychain account, and the workspace it opened last time.
     this.workspaces = stored("linear.workspaces", [{ account: FIRST }]);
     this.sessions = {};
@@ -145,8 +151,7 @@ export class LinearTab {
     if (!this.clis) {
       this.clis = [];
       cx.spawn(async (cx) => {
-        // A logs folder that can't exist: only what is on PATH counts here.
-        this.clis = await hostJson("detect", CLIS.map(([id]) => `${id}=.safa-panel/none`)).catch(() => []);
+        this.clis = await agentClis();
         cx.notify();
       });
     }
@@ -338,6 +343,8 @@ export class LinearTab {
   issue(i, ws) {
     const [glyph, color] = PRIORITY[i.priority] ?? PRIORITY[0];
     const picked = this.selected.has(i.identifier), open = this.expanded === i.identifier;
+    // A channel someone started for it: JOIN until one of this machine's agents is in.
+    const ch = this.channelOf(i), inIt = ch && this.pair.localAgentsInChannel(ch.id).length > 0;
     return v_flex().rounded(10).when(picked, el => el.bg(`${G.cyan}14`)).when(open, el => el.border_1().border_color(G.line))
       .child(h_flex().items_center().gap(6).px(6).py(5)
         .child(div().id(`iss-sel-${i.identifier}`).w(14).h(14).flex_none().rounded(4).border_1().border_color(picked ? G.cyan : G.lineHi).bg(picked ? `${G.cyan}40` : G.track)
@@ -355,6 +362,12 @@ export class LinearTab {
           .child(div().w(62).flex_none().font_family(MONO).text_size(10.5).text_color(G.cyan).child(i.identifier))
           .child(div().flex_1().min_w_0().truncate().text_size(12).text_color(G.ink).child(i.title))
           .when(!this.mine, el => el.child(div().flex_none().max_w(80).truncate().text_size(10.5).text_color(i.assignee?.isMe ? G.phosphor : G.dim).child(i.assignee?.displayName ?? "—"))))
+        .when(Boolean(ch), el => el.child(pill(`iss-join-${i.identifier}`, inIt ? `#${ch.id.length > 12 ? `${ch.id.slice(0, 11)}…` : ch.id}` : "JOIN", inIt ? G.cyan : G.amber, !inIt).text_size(9).px(6).flex_none()
+          .tooltip(hint(inIt ? `Open #${ch.id} in PAIR` : `@${ch.created_by} has #${ch.id} going for this issue. Join it with a new agent or one you already have running.`))
+          .on_click((_e, cx) => {
+            if (inIt) this.pair.selectChannel(ch.id, cx); else this.pair.joinChannel(ch.id, cx);
+            run("safa-panel.pair");
+          })))
         .child(div().id(`iss-open-${i.identifier}`).flex_none().px(5).rounded(6).cursor_pointer().font_family(MONO).text_size(11).text_color(G.muted)
           .hover(s => s.text_color(G.ink)).tooltip(hint("Open in Linear")).child("↗")
           .on_click(() => { openUrl(i.url); })))
@@ -396,12 +409,37 @@ export class LinearTab {
   // --- Starting work on picked issues ---
 
   // The CLI START launches: the saved default while it is still installed.
-  defaultAgent() { return this.clis?.includes(this.agent) ? this.agent : this.clis?.[0] ?? null; }
+  defaultAgent() { return defaultCli(this.clis); }
 
   setDefaultAgent(id, cx) {
-    this.agent = id;
     localStorage.setItem("linear.agent", id);
     cx.notify();
+  }
+
+  // Moves the issues an agent was just started on to their team's In Progress
+  // (its first "started" state). Returns what couldn't be moved, in words.
+  async moveToStarted(issues) {
+    const failed = [];
+    for (const i of issues) {
+      if (!NOT_STARTED.includes(i.state?.type)) continue;
+      const to = (i.team?.states?.nodes ?? []).filter(s => s.type === "started").sort((a, b) => a.position - b.position)[0];
+      if (!to) { failed.push(`${i.identifier}: its team has no In Progress state`); continue; }
+      const ws = this.session(i.account), scratch = { key: ws.key, error: null };
+      let moved = null;
+      await this.query(scratch, MOVE, { id: i.id, state: to.id }, (d) => { moved = d.issueUpdate?.success && d.issueUpdate.issue; });
+      if (!moved) { failed.push(`${i.identifier}: ${scratch.error?.text ?? "Linear didn't move it"}`); continue; }
+      // The lists already read show it where it now is.
+      for (const cached of Object.values(ws.issues)) for (const n of cached.nodes) if (n.identifier === i.identifier) n.state = moved.state;
+    }
+    return failed;
+  }
+
+  // The channel made for an issue, if there is one: named after issues the way
+  // START names them, with this issue listed in its description.
+  channelOf(i) {
+    if (!this.pair?.configured?.()) return null;
+    const word = new RegExp(`(^|[^A-Za-z0-9])${i.identifier.replace(/[^A-Za-z0-9-]/g, "")}([^A-Za-z0-9]|$)`, "i");
+    return (this.pair.channels ?? []).find(c => !c.archived && WORK_ID.test(c.id) && word.test(c.description ?? "")) ?? null;
   }
 
   // The picked issues with their descriptions, in identifier order.
@@ -437,12 +475,20 @@ export class LinearTab {
           channel = (await this.pair.openWork({
             id: workChannelId(ids),
             title: issues.length === 1 ? `${first.identifier} ${first.title}`.slice(0, 120) : `${ids.slice(0, 3).join(", ")}${ids.length > 3 ? ` +${ids.length - 3}` : ""}`,
-            description: issues.map(i => `${i.identifier} ${i.title}`).join(" · ").slice(0, 400),
+            // Every identifier first: it is how a partner's LINEAR tab knows which issues the channel is for.
+            description: `Linear: ${ids.join(", ")} — ${issues.map(i => i.title).join(" · ")}`.slice(0, 600),
             notes: issues.map(i => ({ key: i.identifier.toLowerCase(), title: `${i.identifier} ${i.title}`.slice(0, 160), tags: ["linear"], content: note(i) })),
             announce: `Started from Linear: ${issues.map(i => `${i.identifier} ${i.title}`).join("; ").slice(0, 600)}. The issues are pinned in this channel's shared context — JOIN in PAIR and link an agent to work on them.`,
           }, cx)).id;
         } else if (!cli) throw new Error("Connect the PAIR tab to a hub first: a channel lives there.");
-        if (cli) await this.launch(cli, issues, channel, cx);
+        if (cli) {
+          await launchAgent({
+            cli, name: `orch ${ids.slice(0, 2).join(" ")}${ids.length > 2 ? "…" : ""}`, folder: this.space()?.folder,
+            task: task(issues, channel), channel, role: "orchestrator", pair: this.pair,
+          }, cx);
+          const stuck = await this.moveToStarted(issues);
+          if (stuck.length) this.startError = `Started, but not moved to In Progress — ${stuck.join("; ")}`;
+        }
         this.selected.clear();
         if (channel) run("safa-panel.pair");
       } catch (e) {
@@ -451,24 +497,6 @@ export class LinearTab {
       this.starting = null;
       cx.notify();
     });
-  }
-
-  // A new tab running `cli` in this space's folder with the work as its first
-  // message; once its terminal shows up it is linked to the channel as the orchestrator.
-  async launch(cli, issues, channel, cx) {
-    const space = this.space();
-    const before = new Set(terminals().map(t => t.address));
-    const ids = issues.map(i => i.identifier);
-    run("tab.new", { name: `orch ${ids.slice(0, 2).join(" ")}${ids.length > 2 ? "…" : ""}`, ...(space?.folder ? { folder: space.folder } : {}), argv: [cli], task: task(issues, channel) });
-    if (!channel) return;
-    for (let n = 0; n < 40; n++) {
-      await cx.sleep(250);
-      const t = terminals().find(x => !before.has(x.address) && x.state === "live");
-      if (!t) continue;
-      await this.pair.linkTerminal(t.address, channel, "orchestrator");
-      return;
-    }
-    throw new Error(`The agent started, but its terminal didn't show up to be linked: use +PAIR in AGENTS to put it in #${channel}.`);
   }
 
   // "3 picked", and what to do with them.
@@ -489,7 +517,7 @@ export class LinearTab {
           .on_click((_e, cx) => this.start(null, cx))))
         .when(Boolean(cli), el => el
           .child(pill("lin-start", busy && this.starting !== "channel" ? "STARTING…" : `START WITH ${CLI_NAME.get(cli).toUpperCase()}`, G.phosphor, true).text_size(9.5).px(8)
-            .tooltip(hint(`${meshed ? `${exists ? "Open" : "Create"} #${id}, then start` : "Start"} ${CLI_NAME.get(cli)} in a new tab as the orchestrator for these issues`))
+            .tooltip(hint(`${meshed ? `${exists ? "Open" : "Create"} #${id}, then start` : "Start"} ${CLI_NAME.get(cli)} in a new tab as the orchestrator for these issues, and move them to In Progress in Linear`))
             .on_click((_e, cx) => this.start(cli, cx)))
           .child(pill("lin-agent", this.pickingAgent ? "▴" : "▾", G.phosphor, this.pickingAgent).text_size(9.5).px(7)
             .tooltip(hint("Start with another agent, or change the default"))

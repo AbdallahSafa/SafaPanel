@@ -18,7 +18,7 @@ const ISSUES = [
 ];
 const FULL = { "ENG-412": "Refresh the session cookie.\n\nSecond paragraph.", "ENG-415": "Rotate tokens nightly." };
 
-let hub, url, pair, tab, cx, asked;
+let hub, url, pair, tab, cx, asked, moved, readOnlyKey;
 const realFetch = globalThis.fetch;
 
 async function partner(method, route, body) {
@@ -31,14 +31,20 @@ function linear(body) {
   const { query, variables } = JSON.parse(body);
   asked.push(variables);
   const full = (i) => ({ ...i, description: FULL[i.identifier], priorityLabel: "High", branchName: `feat/${i.identifier.toLowerCase()}`, updatedAt: "2026-12-01T10:00:00Z", project: null, labels: { nodes: [{ name: "auth" }] }, comments: { nodes: [{ body: "Looks right to me", createdAt: "2026-12-02T10:00:00Z", user: { displayName: "Dana" } }] } });
+  if (query.includes("issueUpdate")) {
+    if (readOnlyKey) return { errors: [{ message: "forbidden", extensions: { code: "FORBIDDEN", userPresentableMessage: "This key can only read." } }] };
+    moved.push(variables);
+    return { data: { issueUpdate: { success: true, issue: { identifier: ISSUES.find(i => i.id === variables.id).identifier, state: { name: "In Progress", type: "started" } } } } };
+  }
   if (query.includes("issue(id:")) return { data: { issue: full(ISSUES.find(i => i.identifier === variables.id)) } };
-  return { data: { issues: { nodes: ISSUES.filter(i => variables.ids.includes(i.id)).map(full) } } };
+  const team = { id: "T1", states: { nodes: [{ id: "st-review", name: "In Review", type: "started", position: 3 }, { id: "st-prog", name: "In Progress", type: "started", position: 2 }, { id: "st-todo", name: "Todo", type: "unstarted", position: 1 }] } };
+  return { data: { issues: { nodes: ISSUES.filter(i => variables.ids.includes(i.id)).map(i => ({ ...full(i), team })) } } };
 }
 
 function open() {
   tab = new LinearTab(pair);
   tab.clis = ["claude", "codex"];
-  tab.sessions[tab.account()] = { key: "lin_api_x", org: "Acme", teams: [{ id: "T1", key: "ENG", name: "Eng" }], issues: { "T1:false": { nodes: ISSUES, pageInfo: { hasNextPage: false } } }, error: null };
+  tab.sessions[tab.account()] = { key: "lin_api_x", org: "Acme", teams: [{ id: "T1", key: "ENG", name: "Eng" }], issues: { "T1:false": { nodes: structuredClone(ISSUES), pageInfo: { hasNextPage: false } } }, error: null };
 }
 
 async function connect() {
@@ -53,25 +59,28 @@ async function connect() {
 }
 
 describe("LINEAR tab: open, pick, START", () => {
-  before(async () => {
-    hub = createHub({ host: "127.0.0.1", port: 0, token: TOKEN });
-    url = (await hub.listen()).url;
+  before(() => {
     globalThis.fetch = (u, init) => (String(u).startsWith("https://api.linear.app")
       ? Promise.resolve(new Response(JSON.stringify(linear(init.body)), { status: 200 }))
       : realFetch(u, init));
   });
-  after(() => { globalThis.fetch = realFetch; return hub.close(); });
+  after(() => { globalThis.fetch = realFetch; });
 
-  beforeEach(() => {
+  // A hub of its own for each test: channels outlive a test otherwise.
+  beforeEach(async () => {
+    hub = createHub({ host: "127.0.0.1", port: 0, token: TOKEN });
+    url = (await hub.listen()).url;
     localStorage.clear();
     fake.reset();
     fake.spaces = [{ id: "s1", active: true, name: "eng", folder: "/code/app", branch: "main" }];
     fs.rmSync(path.join(fake.home, ".config"), { recursive: true, force: true });
     asked = [];
+    moved = [];
+    readOnlyKey = false;
     cx = makeCx();
     pair = new PairTab();
   });
-  afterEach(() => pair?.close());
+  afterEach(() => { pair?.close(); return hub.close(); });
 
   it("names a set of issues' channel the same way whatever the order", () => {
     assert.equal(workChannelId(["ENG-412"]), "eng-412");
@@ -112,6 +121,28 @@ describe("LINEAR tab: open, pick, START", () => {
     assert.deepEqual(args.argv, ["claude"]);
     assert.equal(args.folder, "/code/app");
     assert.match(args.task, /ENG-412 Session refresh[\s\S]*Refresh the session cookie\.[\s\S]*ENG-415/);
+    await until(() => !tab.starting, "started");
+    assert.deepEqual(moved, [{ id: "u-412", state: "st-prog" }, { id: "u-415", state: "st-prog" }], "to the team's first started state");
+    assert.ok(texts(tab.render()).includes("In progress".toUpperCase()), "the rows are under In Progress now");
+  });
+
+  it("says so when the key can't move an issue, and still starts the agent", async () => {
+    open();
+    readOnlyKey = true;
+    click(tab, "iss-sel-ENG-412", cx);
+    click(tab, "lin-start", cx);
+    await until(() => !tab.starting && fake.runs.some(([c]) => c === "tab.new"), "started");
+    assert.match(tab.startError, /not moved to In Progress — ENG-412: No access: This key can only read\./);
+  });
+
+  it("leaves Linear alone for CHANNEL ONLY", async () => {
+    await connect();
+    open();
+    click(tab, "iss-sel-ENG-412", cx);
+    click(tab, "lin-channel", cx);
+    await until(() => tab.selected.size === 0, "channel made");
+    assert.deepEqual(moved, []);
+    assert.equal(fake.runs.some(([c]) => c === "tab.new"), false);
   });
 
   it("starts a channel with the issues pinned, links the new orchestrator, and finds the channel again", async () => {
@@ -142,6 +173,8 @@ describe("LINEAR tab: open, pick, START", () => {
     assert.deepEqual(fake.hcCalls.filter(a => a[0] === "label"), [["label", "t50", "safa.mesh=eng-412-415"], ["label", "t50", "safa.role=orchestrator"]]);
     assert.equal(pair.selectedChannel, "eng-412-415");
     assert.equal(tab.selected.size, 0);
+    assert.equal(moved.length, 2);
+    assert.match(snap.channel.description, /^Linear: ENG-412, ENG-415 — /);
 
     // The same issues again: the channel is reused, a partner's edit to a note is kept.
     await partner("PUT", "/api/channels/eng-412-415/context/eng-412", { title: "ENG-412", content: "edited by a partner", pinned: true, updated_by: "partner" });
@@ -156,7 +189,49 @@ describe("LINEAR tab: open, pick, START", () => {
     assert.equal((await partner("GET", "/api/channels")).channels.filter(c => c.id.startsWith("eng-")).length, 1);
   });
 
-  it("offers a partner's new channel with JOIN, then a pill to link an agent", async () => {
+  it("shows JOIN on an issue a partner has a channel for, and joins with a new default agent", async () => {
+    await connect();
+    await partner("POST", "/api/channels", { id: "eng-412-415", title: "ENG-412, ENG-415", description: "Linear: ENG-412, ENG-415 — Session refresh · Token rotation", created_by: "andre" });
+    // Named like one but not about this issue, and one that merely mentions it.
+    await partner("POST", "/api/channels", { id: "eng-41", title: "x", description: "Linear: ENG-41 — other", created_by: "andre" });
+    await partner("POST", "/api/channels", { id: "standup", title: "x", description: "talked about ENG-412", created_by: "andre" });
+    await pair.fetchChannels();
+    open();
+    pair.clis = ["claude", "codex"];
+    localStorage.setItem("linear.agent", "codex");
+    const pillOf = (id) => find(tab.render(), `iss-join-${id}`);
+    assert.deepEqual(texts(pillOf("ENG-412")), ["JOIN"]);
+    assert.deepEqual(texts(pillOf("ENG-415")), ["JOIN"]);
+    assert.equal(tab.channelOf({ identifier: "ENG-41" }).id, "eng-41");
+    assert.equal(tab.channelOf({ identifier: "ENG-4" }), null);
+
+    // JOIN asks first: a new agent (the default CLI leads), or one already running here.
+    fake.terminals = [{ address: "t7", state: "live", name: "api-dev", title: "", status: "idle", labels: {}, program: { name: "claude", agent: "claude" } }];
+    click(tab, "iss-join-ENG-412", cx);
+    assert.equal(pair.selectedChannel, "eng-412-415");
+    assert.equal(fake.runs.some(([c]) => c === "tab.new"), false, "nothing starts until chosen");
+    const prompt = texts(find(pair.render(), "join-prompt"));
+    assert.deepEqual(prompt.filter(t => t.startsWith("+ ")), ["+ CODEX", "+ CLAUDE CODE"]);
+    assert.ok(prompt.includes("api-dev"));
+    click(pair, "join-new-codex", cx);
+    await until(() => fake.runs.some(([c]) => c === "tab.new"), "agent tab opened");
+    const [, args] = fake.runs.find(([c]) => c === "tab.new");
+    assert.deepEqual(args.argv, ["codex"]);
+    assert.match(args.task, /joined Safa Mesh channel #eng-412-415[\s\S]*started by andre/);
+    fake.terminals = [...fake.terminals, { address: "t60", state: "live", name: "", title: "", status: "working", labels: {}, program: { name: "codex", agent: "codex" } }];
+    await until(() => !pair.joining, "joined");
+    assert.equal(find(pair.render(), "join-prompt"), null);
+    assert.deepEqual(fake.hcCalls.filter(a => a[0] === "label"), [["label", "t60", "safa.mesh=eng-412-415"], ["label", "t60", "safa.role=dev"]]);
+    assert.equal(pair.selectedChannel, "eng-412-415");
+    assert.deepEqual(moved, [], "joining changes nothing in Linear");
+    // In it now: the pill opens the channel instead of starting another agent.
+    fake.terminals[1].labels = { "safa.mesh": "eng-412-415" };
+    assert.deepEqual(texts(pillOf("ENG-412")), ["#eng-412-415"]);
+    click(tab, "iss-join-ENG-412", cx);
+    assert.equal(fake.runs.filter(([c]) => c === "tab.new").length, 1);
+  });
+
+  it("joins with an agent already running, and NOT NOW puts none in", async () => {
     await connect();
     await partner("POST", "/api/channels", { id: "rob-7", title: "ROB-7 Pathfinding", description: "", created_by: "andre" });
     await pair.fetchChannels();
@@ -164,6 +239,15 @@ describe("LINEAR tab: open, pick, START", () => {
     assert.ok(texts(pair.render()).includes("@andre started #rob-7"));
     click(pair, "invite-join-rob-7", cx);
     assert.equal(pair.selectedChannel, "rob-7");
+    click(pair, "join-skip", cx);
+    assert.equal(find(pair.render(), "join-prompt"), null);
+    assert.equal(fake.runs.some(([c]) => c === "tab.new"), false);
+    pair.joinChannel("rob-7", cx);
+    click(pair, "join-link-t7", cx);
+    await until(() => fake.hcCalls.some(a => a[0] === "label"), "label written");
+    assert.deepEqual(fake.hcCalls.find(a => a[0] === "label"), ["label", "t7", "safa.mesh=other,rob-7"]);
+    assert.equal(find(pair.render(), "join-prompt"), null);
+    fake.hcCalls.length = 0;
     assert.equal(find(pair.render(), "invite-join-rob-7"), null);
     await until(() => pair.currentSnapshot(), "snapshot");
     click(pair, "link-t7", cx);

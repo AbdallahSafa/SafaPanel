@@ -4,10 +4,11 @@ import { Buffer } from "buffer";
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { mkdir } from "fs/promises";
-import { exec, hc, terminals, panes, run, home, checking, notify, readTextFile, writeTextFile, shared, setShared } from "herdr";
+import { exec, hc, terminals, panes, spaces, run, home, checking, notify, readTextFile, writeTextFile, shared, setShared } from "herdr";
 import { WebSocket } from "websocket";
 import { G, MONO, section, mono, pill, empty, basename, hint } from "./ui.js";
 import { ROLES, meshOf } from "./agents.js";
+import { CLI_NAME, agentClis, defaultCli, launchAgent } from "./launch.js";
 
 const KEYCHAIN_SERVICE = "safa-mesh-token";
 const KEYCHAIN_ACCOUNT = "safa-panel";
@@ -292,6 +293,8 @@ export class PairTab {
   start(cx) {
     if (checking() || this.started) return;
     this.started = true;
+    // The agent CLIs here, for JOIN's new agent.
+    cx.spawn(async (cx) => { this.clis = await agentClis(); cx.notify(); });
     cx.spawn(async (cx) => {
       // Read token from macOS Keychain first.
       const r = await keychain(["find-generic-password", ...KEYCHAIN_ARGS, "-w"]);
@@ -881,6 +884,63 @@ export class PairTab {
     localStorage.setItem("mesh.invites", JSON.stringify([...new Set([...stored("mesh.invites", []), id])].slice(-200)));
     if (join) this.selectChannel(id, cx);
     cx.notify();
+  }
+
+  // Joins a partner's channel: opens it and asks which agent goes in, a new one
+  // or one already running here (it may have the context). With an agent of
+  // this machine's already in it, there is nothing to ask.
+  joinChannel(id, cx) {
+    if (checking()) return;
+    this.settleInvite(id, true, cx);
+    this.joinPrompt = this.localAgentsInChannel(id).length ? null : id;
+    cx.notify();
+  }
+
+  // JOIN's new agent: `cli` in a new tab, linked to the channel, told why it is there.
+  joinWithNew(id, cli, cx) {
+    if (checking() || this.joining) return;
+    const ch = this.channels.find(c => c.id === id);
+    this.joining = id;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await launchAgent({
+          cli, name: `#${id}`.slice(0, 32), folder: spaces().find(s => s.active)?.folder, channel: id, role: "dev", pair: this,
+          task: `You have joined Safa Mesh channel #${id}${ch?.title ? ` ("${ch.title}")` : ""}, started by ${ch?.created_by ?? "a teammate"}, to work on it with their agents. `
+            + "Read the pinned notes in its shared context (mesh_context_list, mesh_context_read) for the work, see who is here (mesh_roster) and what has been said (mesh_inbox). "
+            + "Then tell the orchestrator you are here with mesh_send and ask which part to take; mesh_claim what you work on. If nobody answers, propose a part yourself and wait for my go-ahead before changing code.",
+        }, cx);
+        this.joinPrompt = null;
+        this.setFlash(`Joined #${id} with a new ${CLI_NAME.get(cli)} agent`, cx);
+        this.syncPresence(cx, true);
+      } catch (e) {
+        this.error = this.redact(String(e.message ?? e));
+      }
+      this.joining = null;
+      cx.notify();
+    });
+  }
+
+  // "Join with": a new agent of the default CLI (or another), or one of the agents running here.
+  renderJoinPrompt(id) {
+    const clis = this.clis ?? [], first = defaultCli(clis), mine = this.linkable(id);
+    return v_flex().id("join-prompt").gap(7).p(10).rounded(14).border_1().border_color(`${G.amber}66`).bg(`${G.amber}12`)
+      .child(h_flex().items_center().gap(6)
+        .child(mono(`JOIN #${id} WITH`, G.amber, 10.5).flex_1())
+        .child(pill("join-skip", "NOT NOW", G.muted, false).text_size(9).px(7)
+          .tooltip(hint("Stay in the channel without putting an agent in it"))
+          .on_click((_e, cx) => { this.joinPrompt = null; cx.notify(); })))
+      .when(clis.length > 0, el => el.child(h_flex().flex_wrap().items_center().gap(4)
+        .child(mono("a new agent:", G.dim, 9.5))
+        .children([first, ...clis.filter(c => c !== first)].map(c => pill(`join-new-${c}`, this.joining === id ? "…" : `+ ${CLI_NAME.get(c).toUpperCase()}`, G.phosphor, c === first).text_size(9.5).px(8)
+          .tooltip(hint(`Start ${CLI_NAME.get(c)} in a new tab, linked to #${id} and told to read the channel and report in${c === first ? " (your START WITH default)" : ""}`))
+          .on_click((_e, cx) => this.joinWithNew(id, c, cx))))))
+      .when(mine.length > 0, el => el.child(h_flex().flex_wrap().items_center().gap(4)
+        .child(mono("one you have:", G.dim, 9.5))
+        .children(mine.slice(0, 10).map(a => pill(`join-link-${a.terminal}`, short(a.name, 24), G.cyan, false).text_size(9.5).px(8)
+          .tooltip(hint(`Link ${a.name} (${a.terminal}) to #${id}: pick one that already knows this work${a.own.length ? `. It stays in #${a.own.join(", #")} too` : ""}`))
+          .on_click((_e, cx) => { this.joinPrompt = null; this.linkAgent(a, id, cx); })))))
+      .when(!clis.length && !mine.length, el => el.child(mono("no agent CLI on PATH and no agent running here", G.dim, 9.5)));
   }
 
   toggleArchiveChannel(ch, cx) {
@@ -1832,10 +1892,11 @@ export class PairTab {
           .child(div().truncate().text_size(12).text_color(G.ink).child(c.title || c.id))
           .child(mono(`@${c.created_by} started #${c.id}`, G.amber, 9.5).truncate()))
         .child(pill(`invite-join-${c.id}`, "JOIN", G.amber, true).text_size(9.5).px(8).flex_none()
-          .tooltip(hint("Open this channel, then link one of your agents to it"))
-          .on_click((_e, cx) => this.settleInvite(c.id, true, cx)))
+          .tooltip(hint("Open this channel and choose the agent to put in it: a new one, or one you already have running"))
+          .on_click((_e, cx) => this.joinChannel(c.id, cx)))
         .child(pill(`invite-no-${c.id}`, "✕", G.muted, false).text_size(9.5).px(7).flex_none()
           .on_click((_e, cx) => this.settleInvite(c.id, false, cx)))))
+      .when(Boolean(this.joinPrompt) && this.joinPrompt === this.selectedChannel, el => el.child(this.renderJoinPrompt(this.joinPrompt)))
       .when(!this.selectedChannel, el => el.child(empty("no channels yet — click + NEW to create one")))
       // The cards below read this.snapshot, which is only drawn once it is the selected channel's.
       .when(Boolean(this.selectedChannel) && !this.currentSnapshot(), el => el.child(empty("loading channel…")))
