@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { terminals, agents, run, hc, shared, checking } from "herdr";
-import { G, MONO, section, mono, pill, empty, basename } from "./ui.js";
+import { G, MONO, section, mono, pill, empty, basename, hint } from "./ui.js";
 
 const LABEL = "safa.role";
 const MESH_LABEL = "safa.mesh";
@@ -219,7 +219,7 @@ export class AgentsTab {
   rolePill(agent, key) {
     const role = ROLES.find(r => r.id === agent.role);
     return pill(`role-${key}`, role.short, role.color, agent.manual)
-      .tooltip(agent.manual ? `Set by the ${LABEL} label. Click to change.` : "Guessed from its name and title. Click to set.")
+      .tooltip(hint(agent.manual ? `Set by the ${LABEL} label. Click to change.` : "Guessed from its name and title. Click to set."))
       .on_click((_e, cx) => {
         this.editing = this.editing === key ? null : key;
         this.linking = null;
@@ -239,7 +239,7 @@ export class AgentsTab {
         ? `Linked to ${chs.map(c => `#${c}`).join(", ")} (${MESH_LABEL}), and so are the agents it starts. Click to change or unlink.`
         : "Private (not linked to Safa Mesh). Click to link to a channel.";
     return pill(`mesh-${key}`, label, inherited ? G.cyan : linked ? G.phosphor : G.muted, linked)
-      .px(7).text_size(9.5).tooltip(tip)
+      .px(7).text_size(9.5).tooltip(hint(tip))
       .on_click((_e, cx) => {
         if (this.linking === key) {
           this.linking = null;
@@ -259,7 +259,7 @@ export class AgentsTab {
     return h_flex().flex_wrap().gap(5).pl(25).pb(4)
       .children(ROLES.map(r => pill(`set-${key}-${r.id}`, r.short, r.color, agent.manual && agent.role === r.id)
         .on_click((_e, cx) => this.setRole(agent, r.id, cx))))
-      .child(pill(`set-${key}-auto`, "AUTO", G.muted, !agent.manual).tooltip("Remove the label: guess from its name")
+      .child(pill(`set-${key}-auto`, "AUTO", G.muted, !agent.manual).tooltip(hint("Remove the label: guess from its name"))
         .on_click((_e, cx) => this.setRole(agent, null, cx)));
   }
 
@@ -273,7 +273,7 @@ export class AgentsTab {
           const isOn = linked.includes(ch.id);
           return pill(`link-${key}-${ch.id}`, `#${short(ch.id, 22)}`, G.cyan, isOn)
             .text_size(9.5).px(7)
-            .tooltip(`#${ch.id}${ch.title !== ch.id ? ` · ${ch.title}` : ""} — click to link only here, Shift-click to add/remove`)
+            .tooltip(hint(`#${ch.id}${ch.title !== ch.id ? ` · ${ch.title}` : ""} — click to link only here, Shift-click to add/remove`))
             .on_click((e, cx) => {
               if (e?.modifiers?.shift) {
                 const next = isOn ? linked.filter(c => c !== ch.id) : [...linked, ch.id];
@@ -285,7 +285,7 @@ export class AgentsTab {
         }))
         .when(linked.length > 0, el => el.child(
           pill(`unlink-${key}`, "UNLINK", G.red, false).text_size(9.5).px(7)
-            .tooltip(`Clear ${MESH_LABEL} so this agent becomes private again`)
+            .tooltip(hint(`Clear ${MESH_LABEL} so this agent becomes private again`))
             .on_click((_e, cx) => this.setMesh(agent, [], cx)))))
       .child(h_flex().items_center().gap(5)
         .child(div().flex_1().min_w_0().child(
@@ -300,7 +300,7 @@ export class AgentsTab {
   expander(agent, key, below) {
     const open = this.open.has(agent.address);
     return pill(`open-${key}`, `${open ? "▾" : "▸"} ${below}`, G.violet, open)
-      .tooltip(open ? "Hide its agents" : `Show the ${below} it manages`)
+      .tooltip(hint(open ? "Hide its agents" : `Show the ${below} it manages`))
       // Read when clicked, not when drawn: the handler can outlive this render.
       .on_click((_e, cx) => { if (!this.open.delete(agent.address)) this.open.add(agent.address); cx.notify(); });
   }
@@ -333,7 +333,7 @@ export class AgentsTab {
     return v_flex()
       .child(h_flex().items_center().gap(6).pl(8).pr(8).py(3).rounded(8).hover(s => s.bg(G.glassHi))
         .child(h_flex().id(`ag-${key}`).flex_1().min_w_0().items_center().gap(7).cursor_pointer()
-          .tooltip(agent.doing || agent.address)
+          .tooltip(hint(agent.doing || agent.address))
           .on_click(() => run("agent.focus", { terminal: agent.address }))
           .child(div().flex_none().font_family(MONO).text_size(11).text_color(G.dim).child(lines))
           .child(this.dot(agent))
@@ -381,7 +381,7 @@ export class AgentsTab {
         .on_click((_e, cx) => { this.filter = this.filter === r.id ? null : r.id; cx.notify(); })));
     const places = h_flex().flex_wrap().gap(6)
       .children(projects.map(p => pill(`prj-${p}`, `${p} ${all.filter(a => a.project === p).length}`, G.muted, this.project === p)
-        .tooltip(this.project === p ? "Show every project" : "Only this project")
+        .tooltip(hint(this.project === p ? "Show every project" : "Only this project"))
         .on_click((_e, cx) => { this.project = this.project === p ? null : p; cx.notify(); })));
 
     const groups = ROLES.filter(r => this.filter ? this.filter === r.id : count(r.id)).map(r => {

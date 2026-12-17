@@ -18,6 +18,11 @@ export const DEFAULT_PORT = 7474;
 export const DEFAULT_MAX_BODY_BYTES = DEFAULT_MAX_PAYLOAD_BYTES;
 export const SCREEN_MAX_CHARS = 16384;
 export const DEFAULT_SCREEN_MAX_AGE_MS = 60000;
+export const USAGE_MAX_BYTES = 8192;
+export const USAGE_MAX_OWNERS = 200;
+export const USAGE_MAX_PROVIDERS = 8;
+export const USAGE_MAX_LIMITS = 8;
+export const DEFAULT_USAGE_MAX_AGE_MS = 15 * 60000;
 
 function makeHttpError(status, code, message) {
   const err = new Error(message);
@@ -142,6 +147,63 @@ function capScreenText(text) {
   return first >= 0xdc00 && first <= 0xdfff ? tail.slice(1) : tail;
 }
 
+const isCount = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+
+function usageLabel(value, what, max, { optional = false } = {}) {
+  if (optional && (value === undefined || value === null || value === '')) return null;
+  if (typeof value !== 'string' || !value.trim() || value.length > max) {
+    throw makeHttpError(400, 'validation_error', `${what} must be a string of 1-${max} characters`);
+  }
+  return value.trim();
+}
+
+// A usage summary as stored: only the fields below are kept, so nothing else a
+// client sends (a prompt, a path, an account) can ride along.
+function normalizeUsage(body) {
+  const bad = (message) => makeHttpError(400, 'validation_error', message);
+  if (!Array.isArray(body.providers) || body.providers.length > USAGE_MAX_PROVIDERS) {
+    throw bad(`providers must be an array of at most ${USAGE_MAX_PROVIDERS}`);
+  }
+  return body.providers.map((p, i) => {
+    const at = `providers[${i}]`;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) throw bad(`${at} must be an object`);
+    if (!isCount(p.tokens_today)) throw bad(`${at}.tokens_today must be a number >= 0`);
+    if (p.tokens_period !== undefined && p.tokens_period !== null && !isCount(p.tokens_period)) {
+      throw bad(`${at}.tokens_period must be a number >= 0`);
+    }
+    const limits = p.limits ?? [];
+    if (!Array.isArray(limits) || limits.length > USAGE_MAX_LIMITS) {
+      throw bad(`${at}.limits must be an array of at most ${USAGE_MAX_LIMITS}`);
+    }
+    return {
+      id: usageLabel(p.id, `${at}.id`, 32, { optional: true }),
+      name: usageLabel(p.name, `${at}.name`, 48),
+      plan: usageLabel(p.plan, `${at}.plan`, 48, { optional: true }),
+      tokens_today: Math.round(p.tokens_today),
+      tokens_period: isCount(p.tokens_period) ? Math.round(p.tokens_period) : null,
+      limits: limits.map((l, j) => {
+        const where = `${at}.limits[${j}]`;
+        if (!l || typeof l !== 'object' || Array.isArray(l)) throw bad(`${where} must be an object`);
+        if (!isCount(l.used_percent) || l.used_percent > 100) {
+          throw bad(`${where}.used_percent must be a number from 0 to 100`);
+        }
+        for (const key of ['resets_at', 'read_at']) {
+          if (l[key] !== undefined && l[key] !== null && !isCount(l[key])) {
+            throw bad(`${where}.${key} must be a time in epoch milliseconds, or null`);
+          }
+        }
+        return {
+          group: usageLabel(l.group, `${where}.group`, 64, { optional: true }),
+          window: usageLabel(l.window, `${where}.window`, 48),
+          used_percent: l.used_percent,
+          resets_at: l.resets_at ?? null,
+          read_at: l.read_at ?? null,
+        };
+      }),
+    };
+  });
+}
+
 function parseBoolParam(val) {
   if (!val) return false;
   const s = String(val).trim().toLowerCase();
@@ -156,6 +218,7 @@ export function createHub({
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   heartbeatIntervalMs = 30000,
   screenMaxAgeMs = DEFAULT_SCREEN_MAX_AGE_MS,
+  usageMaxAgeMs = DEFAULT_USAGE_MAX_AGE_MS,
   now = Date.now,
 } = {}) {
   if (typeof token !== 'string' || !token.trim()) {
@@ -193,6 +256,18 @@ export function createHub({
       return null;
     }
     return byMember;
+  }
+
+  // Usage summaries people chose to share: owner -> { providers, updated_at }.
+  // Memory only, like screens: never in SQLite, never broadcast.
+  const usage = new Map();
+
+  function freshUsage() {
+    const cutoff = now() - usageMaxAgeMs;
+    for (const [owner, summary] of usage) {
+      if (summary.updated_at < cutoff) usage.delete(owner);
+    }
+    return usage;
   }
 
   async function handleRequest(req, res) {
@@ -260,6 +335,47 @@ export function createHub({
             channel_ids: result.channel_ids,
           });
           sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+        sendError(res, 405, 'method_not_allowed', `Method ${method} not allowed`);
+        return;
+      }
+
+      // /api/usage
+      if (segments.length === 2 && segments[0] === 'api' && segments[1] === 'usage') {
+        if (method !== 'GET') {
+          sendError(res, 405, 'method_not_allowed', `Method ${method} not allowed`);
+          return;
+        }
+        const list = [...freshUsage()]
+          .map(([owner, summary]) => ({ owner, ...summary }))
+          .sort((a, b) => a.owner.localeCompare(b.owner));
+        sendJson(res, 200, { usage: list, now: now() });
+        return;
+      }
+
+      // /api/usage/:owner
+      if (segments.length === 3 && segments[0] === 'api' && segments[1] === 'usage') {
+        const owner = decodeSegment(segments[2]);
+        if (!isValidOwner(owner)) {
+          sendError(res, 400, 'validation_error', 'owner must be 1-64 characters without whitespace, "/" or ","');
+          return;
+        }
+        if (method === 'PUT') {
+          const body = await readJsonBody(req, Math.min(maxBodyBytes, USAGE_MAX_BYTES));
+          const providers = normalizeUsage(body);
+          const fresh = freshUsage();
+          if (!fresh.has(owner) && fresh.size >= USAGE_MAX_OWNERS) {
+            sendError(res, 429, 'too_many', `At most ${USAGE_MAX_OWNERS} people can share usage at once`);
+            return;
+          }
+          fresh.set(owner, { providers, updated_at: now() });
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (method === 'DELETE') {
+          usage.delete(owner);
+          sendJson(res, 200, { ok: true });
           return;
         }
         sendError(res, 405, 'method_not_allowed', `Method ${method} not allowed`);

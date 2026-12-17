@@ -149,6 +149,14 @@ const COMMANDS = {
     await api("PUT", `/api/channels/${CH}/screens/${encodeURIComponent(`${PARTNER}/${terminal}`)}`, { text: words.join(" ").replaceAll("\\n", "\n") });
     await publish();
   }],
+  usage: ["<percent|off>", "share the partner's usage (5-hour limit that full), for USAGE → TEAM", async (rest) => {
+    if (rest === "off") { await api("DELETE", `/api/usage/${PARTNER}`); return; }
+    const used = Math.min(100, Math.max(0, Number(rest) || 0));
+    await api("PUT", `/api/usage/${PARTNER}`, { providers: [{
+      id: "claude", name: "Claude Code", plan: "max", tokens_today: 1_200_000, tokens_period: 9_000_000,
+      limits: [{ window: "5h", used_percent: used, resets_at: Date.now() + 2 * 3600e3, read_at: Date.now() }, { window: "weekly", used_percent: 12, resets_at: Date.now() + 4 * 864e5, read_at: Date.now() }],
+    }] });
+  }],
   leave: ["", "partner's agents go offline", async () => { present = false; await publish(); }],
   join: ["", "…and come back", async () => { present = true; await publish(); }],
   echo: ["<on|off>", "auto-reply to what you send the partner", async (rest) => { echo = rest === "on"; say(`echo ${echo ? "on" : "off"}`); }],

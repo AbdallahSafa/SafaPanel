@@ -289,7 +289,7 @@ describe("PAIR tab", () => {
     });
   });
 
-  it("shares its agents' screens only when asked, and shows a partner's on hover and PEEK", async () => {
+  it("shares its agents' screens only when asked, and shows a partner's with PEEK and EXPAND", async () => {
     const screenOf = async (member) => {
       const r = await fetch(`${url}/api/channels/${CH}/screens/${encodeURIComponent(member)}`, { headers: { Authorization: `Bearer ${TOKEN}` } });
       return r.ok ? (await r.json()).screen.text : null;
@@ -311,11 +311,16 @@ describe("PAIR tab", () => {
     tab.fetchScreens(cx);
     await until(() => tab.screens.has("partner/t1"), "partner's screen fetched");
     const tip = find(tab.render(), "mbr-partner/t1").tooltip;
-    assert.match(tip, /working · ⎇ feat\/api · sessions/);
-    assert.match(tip, /42 passing/);
+    assert.match(tip.replace(/\n/g, " "), /working · ⎇ feat\/api · sessions/);
+    assert.ok(tip.split("\n").every(row => row.length <= 56), "wrapped to the panel");
+    assert.doesNotMatch(tip, /42 passing/, "the hover no longer carries the screen");
     assert.ok(!texts(tab.render()).includes("42 passing"), "not drawn until pinned");
     click(tab, "peek-partner/t1", cx);
     assert.ok(texts(tab.render()).includes("42 passing"));
+    click(tab, "peek-expand-partner/t1", cx);
+    assert.deepEqual(fake.runs.at(-1), ["mod.open", { name: "safa-screen" }], "the whole screen, in an overlay");
+    assert.match(fake.shared.get("mesh.screen").text, /Editing src\/session.ts\n42 passing/);
+    assert.equal(fake.shared.get("mesh.screen").where, "working · ⎇ feat/api · sessions");
 
     click(tab, "roster-screens", cx);
     for (let i = 0; i < 50 && await screenOf("safa/t7") !== null; i++) await new Promise(r => setTimeout(r, 10));

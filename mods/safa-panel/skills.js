@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { checking, home, notify, readTextFile, writeTextFile } from "herdr";
 import { hostJson, cli } from "./host.js";
-import { G, MONO, card, heading, folded, mono, pill, empty } from "./ui.js";
+import { G, MONO, card, heading, folded, mono, pill, empty, hint } from "./ui.js";
 
 // Each SKILL.md one level under the given folders (a trailing /* means every
 // folder inside), read by host.mjs: its path, then its front matter.
@@ -283,7 +283,7 @@ export class SkillsTab {
   row(cli, k) {
     const key = `${cli[0]}:${k.id ?? k.name}`, busy = this.pending.has(key), on = busy ? this.pending.get(key) : k.on;
     return h_flex().id(`sk-row-${key}`).gap(10).items_center().pl(16).pr(4).py(4).rounded(10)
-      .hover(s => s.bg(G.glass)).tooltip(`${k.about || k.name}\n\n${k.path}`)
+      .hover(s => s.bg(G.glass)).tooltip(hint(`${k.about || k.name}\n\n${k.path}`))
       .child(v_flex().flex_1().min_w(0)
         .child(mono(k.name, on ? G.ink : G.dim, 11.5).truncate())
         .when(Boolean(k.about), el => el.child(div().truncate().text_size(10.5).text_color(G.dim).child(k.about))))

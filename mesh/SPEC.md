@@ -197,6 +197,18 @@ The latest screen text of an agent, for partners to glance at. Kept in hub memor
 - `DELETE /api/channels/:id/screens/:member` → `{ "ok": true }` (also when there was none).
 - Screens older than 60 seconds (`createHub({ screenMaxAgeMs })`; the clock is injectable as `createHub({ now })` for tests) are pruned lazily, whenever the channel's screens are next read or written. Deleting a channel drops its screens.
 
+### Shared usage summaries (ephemeral)
+One small summary per owner of how much each agent CLI on their machine has used, for the others on the hub to see (SafaPanel's USAGE tab, opt-in **SHARE**). Not tied to a channel. Kept in hub memory only, like screens: never written to SQLite, never broadcast over WebSocket, gone when the hub restarts. A hub without these routes answers `404 not_found`; clients treat that as "nobody shares".
+`:owner` must be a valid owner (§4), otherwise `400 validation_error`.
+- `PUT /api/usage/:owner` `{ "providers": [ { "id"?, "name", "plan"?, "tokens_today", "tokens_period"?, "limits"?: [ { "group"?, "window", "used_percent", "resets_at"?, "read_at"? } ] } ] }` → `{ "ok": true }`
+  - Replaces that owner's summary. The body may be at most 8192 bytes (`413 payload_too_large`), with at most 8 providers and 8 limits each.
+  - `name` (1-48 chars) and `window` (1-48) are required strings; `id` (≤32), `plan` (≤48) and `group` (≤64) are optional. `tokens_today` / `tokens_period` are numbers ≥ 0 (stored rounded). `used_percent` is a number from 0 to 100. `resets_at` (when the window resets) and `read_at` (when the CLI reported it) are epoch milliseconds or `null`. Anything else is `400 validation_error`.
+  - Only these fields are stored; unknown ones are dropped, and missing optional ones read back as `null`.
+  - At most 200 owners at once; a new one beyond that gets `429 too_many`.
+- `GET /api/usage` → `{ "usage": [ { "owner", "providers", "updated_at" } ], "now" }`, sorted by owner. `now` is the hub's clock, so a client can show a summary's age without trusting its own.
+- `DELETE /api/usage/:owner` → `{ "ok": true }` (also when there was none).
+- A summary expires 15 minutes after it was last sent (`createHub({ usageMaxAgeMs })`), pruned lazily on the next read or write.
+
 ---
 
 ## 6. WebSocket Protocol (`ws://<host>:<port>/ws?token=<token>` or `Authorization` header)

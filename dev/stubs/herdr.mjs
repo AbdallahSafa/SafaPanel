@@ -62,6 +62,7 @@ export const spaces = () => [];
 export const window = () => ({ visible: true });
 export const run = (command, args) => { fake.runs.push([command, args]); };
 export const home = () => fake.home;
+export const appHome = () => path.join(fake.home, ".config", "herdr-app");
 export const checking = () => false;
 export const notify = (n) => { fake.notifications.push(n); };
 export const readTextFile = (file) => fsp.readFile(file, "utf8");

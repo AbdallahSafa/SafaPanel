@@ -35,9 +35,10 @@ Run the same commands from PowerShell, in the cloned folder. What differs:
 - There is no macOS Keychain, so the mesh token is kept in
   `~/.config/safa-mesh/config.json` and Linear keys in
   `~/.config/safa-panel/secrets.json`, as plain text in your user folder.
-- The MCP tab lists servers, who is using them, and the save / play buttons,
-  but has no window thumbnails and can't bring an app to the front. A desktop
-  app shows there only while it is open.
+- The MCP tab lists servers, who is using them, the save / play buttons and
+  window thumbnails (taken by Windows PowerShell, no permission needed; a
+  minimised window keeps its last picture), but can't bring an app to the
+  front. A desktop app shows there only while it is open.
 
 Your own layout is untouched. To go back: `herdr-app do layout.switch --name main`
 (or `ctrl-shift-l` to cycle layouts).
@@ -63,6 +64,13 @@ Show or hide the panel from the command palette: **Safa Panel: show or hide**.
   Claude Code reports its 5-hour and weekly limits only to a status line:
   `node install.mjs --claude-limits` adds one (`claude-limits.mjs`) to
   `~/.claude/settings.json`, unless you already have a status line.
+  With a Safa Mesh hub set up in PAIR, the **SHARE** pill (off by default)
+  sends this machine's summary to the hub about once a minute: each CLI's
+  name and plan, how much of its limits is used and when they reset, and its
+  token totals. Never prompts, replies, file names, accounts or costs. Everyone on the
+  hub sees what the others share in a **TEAM** section; the hub keeps a
+  summary in memory for 15 minutes, and switching SHARE off takes it down.
+  Needs a hub from this version: against an older one TEAM simply isn't shown.
 - **SKILLS**: the skills each agent CLI has installed.
 - **MCP**: the MCP servers Claude Code, the Claude app, Codex, Grok and
   Antigravity are set up with, and which are running now. A server that drives
@@ -111,9 +119,10 @@ unexpected prompts into running terminals.
   label of their own (`↳#channel` in AGENTS). Give one its own label to put
   it somewhere else; unlinking the parent unlinks them all.
 - **SCREENS (opt-in, per channel):** the Linked Agents' **SCREENS** pill shares
-  the last 40 lines of each of your linked agents' terminals with the channel.
-  Partners see them by hovering your agent in their roster, or pinned open
-  with **PEEK**. The hub keeps a screen in memory for a minute, never on disk.
+  what is on each of your linked agents' terminals with the channel.
+  Partners pin the last lines open in their roster with **PEEK**, and
+  **EXPAND** there opens the whole screen in a large overlay (Esc closes it).
+  The hub keeps a screen in memory for a minute, never on disk.
   Whatever is on screen is shared, so leave it off around secrets.
 - **Zero dependencies:** Both `safa-hub` and `safa-mcp` run directly on Node.js 22+
   (`node:sqlite` + built-in HTTP + RFC 6455 WebSocket).

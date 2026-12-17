@@ -6,7 +6,7 @@ import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { exec, appHome, checking, home, notify, readTextFile, run, settings, terminals } from "herdr";
 import { hostJson, cli, openUrl } from "./host.js";
-import { G, card, section, mono, pill, empty, basename } from "./ui.js";
+import { G, card, section, mono, pill, empty, basename, hint } from "./ui.js";
 import { ACTIONS, SHOTS, shots } from "./mcp-apps.js";
 
 // Windows editors may save a file with a byte-order mark, which JSON.parse refuses.
@@ -100,7 +100,7 @@ function needle(s) {
 }
 
 // The apps the last scan found, by id, and whether this is a Mac (the only
-// system where an app can be opened, raised and pictured from here).
+// system where an app can be opened or raised from here; Windows pictures them too).
 const APPS = new Map();
 let MAC = true;
 const appName = (id) => APPS.get(id)?.name ?? basename(id).replace(/\.app$/, "");
@@ -210,7 +210,8 @@ export class McpTab {
     this.acting = new Set();
     // Window thumbnails: each app's last good picture ({w, h, title, at}).
     // A capture also fails while the screen is locked or asleep, so a miss
-    // keeps the old picture; only never having had one points at the permission.
+    // keeps the old picture; only never having had one points at the
+    // permission (macOS) or at windows that can't be pictured (Windows).
     this.thumbs = localStorage.getItem("mcpThumbs") !== "off";
     try { this.shot = new Map(JSON.parse(localStorage.getItem("mcpShots") ?? "[]")); } catch { this.shot = new Map(); }
     this.ticks = 0;
@@ -293,20 +294,23 @@ export class McpTab {
       .child(h_flex().gap(6).items_center()
         .child(mono(summary, G.dim, 10).flex_1())
         .child(pill("mcp-thumbs", "thumbs", G.cyan, this.thumbs)
-          .tooltip(`Thumbnails ${this.thumbs ? "on" : "off"}: a picture of each open app's window, every 10 seconds while this tab shows`)
+          .tooltip(hint(`Thumbnails ${this.thumbs ? "on" : "off"}: a picture of each open app's window, every 10 seconds while this tab shows`))
           .on_click((_e, cx) => {
             this.thumbs = !this.thumbs;
             localStorage.setItem("mcpThumbs", this.thumbs ? "on" : "off");
             this.load(cx);
             cx.notify();
           }))
-        .child(pill("mcp-refresh", this.busy ? "…" : "↻", G.muted, false).tooltip("Read every CLI's servers again")
+        .child(pill("mcp-refresh", this.busy ? "…" : "↻", G.muted, false).tooltip(hint("Read every CLI's servers again"))
           .on_click((_e, cx) => this.load(cx))))
       .when(!this.rows.length, el => el.child(empty("no MCP servers set up")))
-      .when(this.thumbs && this.denied, el => el.child(card().gap(6)
+      .when(this.thumbs && this.denied && MAC, el => el.child(card().gap(6)
         .child(mono("Thumbnails need the Screen Recording permission: allow Herdr, restart it, then ↻.", G.amber, 10.5))
         .child(h_flex().child(pill("mcp-allow", "open settings", G.amber, true)
           .on_click(() => { openUrl(SCREEN_RECORDING); })))))
+      // Windows asks no permission: the window itself gave no picture.
+      .when(this.thumbs && this.denied && !MAC, el => el.child(card()
+        .child(mono("Windows gave no picture of these apps' windows (a locked screen, or an app that blocks capture). The next try is in a few seconds.", G.amber, 10.5))))
       .when(apps.length > 0, el => el.child(section("mcp-apps", "desktop apps", MAC ? mono("click to open", G.dim, 10) : null,
         c => c.children(apps.map(r => this.appRow(r, (width ?? 340) / (Number(settings().zoom) || 1) - 50)))).gap(4)))
       .when(rest.length > 0, el => el.child(section("mcp-rest", "other servers", mono(String(rest.length), G.muted, 10.5),
@@ -333,7 +337,7 @@ export class McpTab {
     const open = (_e, cx) => this.open(r.app, cx);
     return v_flex().gap(4).pt(4).border_t_1().border_color(G.track)
       .child(h_flex().id(`mcp-${r.key}`).gap(9).items_start().px(6).py(5).rounded(10).cursor_pointer().hover(s => s.bg(G.glassHi))
-        .tooltip(`${MAC ? `${r.open ? `Bring ${name} to the front` : `Open ${name}`}\n\n` : ""}${[r.command, ...r.args].join(" ")}\n${this.where(r)}`)
+        .tooltip(hint(`${MAC ? `${r.open ? `Bring ${name} to the front` : `Open ${name}`}\n\n` : ""}${[r.command, ...r.args].join(" ")}\n${this.where(r)}`))
         .on_click(open)
         .child(div().pt(5).child(dot(color, drivers > 0 && r.open)))
         .child(v_flex().flex_1().min_w_0().gap(1)
@@ -342,13 +346,13 @@ export class McpTab {
             .child(mono(state, color, 10).flex_none()))
           .when(Boolean(shot?.title), el => el.child(mono(shot?.title ?? "", G.muted, 10).truncate()))
           .child(mono(`${r.name} · ${this.clis(r)}`, G.dim, 10).truncate())))
-      .when(Boolean(shot) && shot.w > 0, el => el.child(v_flex().id(`mcp-${r.key}-shot`).px(6).gap(2).cursor_pointer().on_click(open)
+      .when(Boolean(shot) && shot.w > 0, el => el.child(v_flex().id(`mcp-${r.key}-shot`).px(6).gap(2).when(MAC, el => el.cursor_pointer()).on_click(open)
         .child(image(`${SHOTS}/${key}.jpg`).w(width - 12).h(Math.round((width - 12) * shot.h / shot.w)).rounded(8))
         // Older than a few captures: the window couldn't be pictured since.
         .when(Date.now() - shot.at > 45000, el => el.child(mono(`as of ${ago(shot.at)} ago`, G.dim, 10)))))
       .when(actions.length > 0, el => el.child(h_flex().gap(5).pl(23).children(actions.map(a => {
         const busy = this.acting.has(`${r.key}:${a.id}`);
-        return pill(`mcp-${r.key}-do-${a.id}`, busy ? "…" : a.label, G.phosphor, busy).tooltip(a.tip)
+        return pill(`mcp-${r.key}-do-${a.id}`, busy ? "…" : a.label, G.phosphor, busy).tooltip(hint(a.tip))
           .on_click((_e, cx) => this.act(r, a, cx));
       }))))
       .when(drivers > 1, el => el.child(mono(`⚠ ${drivers} agents are working in ${name} at the same time`, G.amber, 10).pl(23)))
@@ -360,7 +364,7 @@ export class McpTab {
     const what = r.command ? basename(needle(r) ?? r.command) : host(r.url);
     return v_flex().gap(3).pt(4).border_t_1().border_color(G.track)
       .child(h_flex().id(`mcp-${r.key}`).gap(9).items_start().px(6).py(5).rounded(10).hover(s => s.bg(G.glass))
-        .tooltip(`${r.command ? [r.command, ...r.args].join(" ") : r.url}\n${this.where(r)}`)
+        .tooltip(hint(`${r.command ? [r.command, ...r.args].join(" ") : r.url}\n${this.where(r)}`))
         .child(div().pt(5).child(dot(n ? G.phosphor : G.dim, r.users.some(driving))))
         .child(v_flex().flex_1().min_w_0().gap(1)
           .child(h_flex().gap(8).items_center()
@@ -381,10 +385,10 @@ export class McpTab {
     const called = r.users.filter(u => u.last), quiet = r.users.filter(u => !u.last);
     return h_flex().flex_wrap().items_center().gap(5).pl(23).pb(2)
       .children(called.map(u => pill(`mcp-${r.key}-${u.key}`, `${name(u)} · ${ago(u.last.at)}`, driving(u) ? G.phosphor : G.cyan, driving(u))
-        .tooltip(`Last call: ${u.last.tool}, ${new Date(u.last.at).toLocaleTimeString()}\nClick to go to this agent (${u.terminal}).`)
+        .tooltip(hint(`Last call: ${u.last.tool}, ${new Date(u.last.at).toLocaleTimeString()}\nClick to go to this agent (${u.terminal}).`))
         .on_click(() => run("agent.focus", { terminal: u.terminal }))))
       .when(quiet.length > 0, el => el.child(div().id(`mcp-${r.key}-quiet`)
-        .tooltip(`Have it loaded, with no call seen lately (calls are read from Claude Code's transcripts only):\n${quiet.map(u => `${name(u)}${u.n > 1 ? ` ×${u.n}` : ""}`).join("\n")}`)
+        .tooltip(hint(`Have it loaded, with no call seen lately (calls are read from Claude Code's transcripts only):\n${quiet.map(u => `${name(u)}${u.n > 1 ? ` ×${u.n}` : ""}`).join("\n")}`))
         .child(mono(`${called.length ? "+" : ""}${quiet.length} loaded, not calling`, G.dim, 10))));
   }
 }

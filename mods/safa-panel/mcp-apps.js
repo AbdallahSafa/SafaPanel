@@ -9,12 +9,13 @@ import { basename } from "./ui.js";
 export const SHOTS = "mods/safa-panel-shots";
 
 // A fresh picture of each app's main window: key -> {state, w, h, title},
-// state "ok" (saved as <key>.jpg), "denied" or "none" (no window). See shots.sh;
-// only macOS can take them, so elsewhere there are none.
+// state "ok" (saved as <key>.jpg), "denied" (no picture came out) or "none" (no
+// window). See shots.sh, and host.mjs's SHOTS_CS for Windows; Linux has none.
 export async function shots(apps) {
   if (!apps.length) return new Map();
-  const r = await host("shots", [`${appHome()}/${SHOTS}`, ...apps.map(a => `${a.key}=${a.pids.join(",")}`)]);
-  return new Map(r.stdout.split("\n").filter(Boolean).map(l => {
+  // Windows compiles its side on each run, which can take a few seconds.
+  const r = await host("shots", [`${appHome()}/${SHOTS}`, ...apps.map(a => `${a.key}=${a.pids.join(",")}`)], { timeout: 30000 });
+  return new Map(r.stdout.split(/\r?\n/).filter(Boolean).map(l => {
     const [key, state, w, h, title] = l.split("\t");
     return [key, { state, w: Number(w), h: Number(h), title: title ?? "" }];
   }));

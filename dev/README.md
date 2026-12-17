@@ -1,5 +1,8 @@
 # Testing the PAIR tab on one laptop
 
+USAGE's SHARE pill and TEAM section are tested the same way, in
+`dev/usage.test.mjs` (`--test dev/*.test.mjs` runs everything).
+
 PAIR needs a hub and a second person. These two tools stand in for both.
 
 ## 1. Headless tests (no Herdr window, under a second)
@@ -44,7 +47,8 @@ to `#dev-pair` (AGENTS → `+PAIR`). At the `partner>` prompt:
 | `note <key> <text>` / `unnote <key>` | live Shared Context updates (try it while you have the same note open in EDIT) |
 | `claim <scope>` / `release <scope>` | claim chips on the roster |
 | `status t2 blocked` / `leave` / `join` | roster status, partner going offline |
-| `screen t1 <text>` | a partner agent's shared screen: hover its roster row, or PEEK |
+| `screen t1 <text>` | a partner agent's shared screen: PEEK on its roster row, then EXPAND |
+| `usage <percent>` / `usage off` | the partner shares their usage: USAGE → TEAM |
 | `echo on` | replies to whatever you send, so REPLY and compose round-trip |
 | `roster` | what the hub holds, including your linked agents |
 

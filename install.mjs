@@ -53,9 +53,10 @@ export function syncDir(src, dst) {
   }
 }
 
-// safa-tabs is Herdr's tab bar (sheet-tabs) plus the panel's button.
+// safa-tabs is Herdr's tab bar (sheet-tabs) plus the panel's button;
+// safa-screen is the overlay PAIR's EXPAND opens.
 function syncMod() {
-  for (const name of ["safa-panel", "safa-tabs"]) {
+  for (const name of ["safa-panel", "safa-tabs", "safa-screen"]) {
     const dst = path.join(home, "mods", name);
     // A mod linked by an older install becomes a real folder.
     try { if (fs.lstatSync(dst).isSymbolicLink()) fs.rmSync(dst); } catch { /* not there yet */ }

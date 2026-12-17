@@ -4,13 +4,21 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { checking, home, readTextFile } from "herdr";
 import { host, hostJson, cli } from "./host.js";
-import { G, MONO, section, mono, pill, meter, spark, tokens, empty } from "./ui.js";
+import { G, MONO, section, mono, pill, meter, spark, tokens, empty, hint } from "./ui.js";
 
 const DAYS = 14;
 // Quotas cost agy a round trip to its server: ask at most this often unless asked.
 const QUOTA_EVERY = 10 * 60e3;
 // Where claude-limits.mjs, a Claude Code status line, saves the limits it is told.
 const CLAUDE_LIMITS = ".cache/safa-panel/claude-limits.json";
+
+// With SHARE on, this machine's summary goes to the Safa Mesh hub this often,
+// from readings no older than STALE; the team's is asked for this often while shown.
+const SHARE_EVERY = 60e3;
+const STALE = 2 * 60e3;
+const TEAM_EVERY = 30e3;
+const SHARE_TIP = "each CLI's name and plan, how much of its limits is used and when they reset, and its token totals. "
+  + "Only those numbers: never prompts, replies, file names or accounts. The hub keeps them in memory for 15 minutes, never on disk.";
 
 // Every CLI the tab knows, in the order they show when usage is level. One is
 // here when its command is on PATH or it has left its logs in the home folder.
@@ -41,7 +49,7 @@ function lastDays() {
 
 // What the cards show, from usage by local hour and model. `active` holds the
 // sessions seen each day; one that spans days counts once in the fortnight.
-function summarize(hours, active = {}) {
+export function summarize(hours, active = {}) {
   const days = lastDays(), today = days[DAYS - 1];
   const byDay = {}, byHour = Array(24).fill(0), models = {}, all = ROW(), now = ROW();
   for (const [hour, byModel] of Object.entries(hours)) {
@@ -74,12 +82,12 @@ function clock(iso) {
 // [name, percent used, reset time in epoch seconds]. A window whose reset
 // time has passed is empty again, whatever the old reading says. `plan` is
 // the plan that reading named, which may have lapsed since.
-function reading(at, windows, plan) {
+export function reading(at, windows, plan) {
   const buckets = windows.map(([window, percent, resets]) => {
     const over = !resets || resets * 1000 <= Date.now();
     return { window, used: over ? 0 : percent / 100, reset: over ? null : new Date(resets * 1000).toISOString() };
   });
-  return { groups: [{ name: `as of ${clock(at)}${plan ? ` · ${plan} plan` : ""}`, buckets }] };
+  return { groups: [{ name: `as of ${clock(at)}${plan ? ` · ${plan} plan` : ""}`, at: new Date(at).getTime(), plan, buckets }] };
 }
 
 function until(iso) {
@@ -88,8 +96,19 @@ function until(iso) {
   return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`;
 }
 
+function ago(ms) {
+  const m = Math.floor(Math.max(0, ms) / 60e3);
+  return m < 1 ? "just now" : m < 60 ? `${m}m ago` : `${Math.floor(m / 60)}h ago`;
+}
+
 export class UsageTab {
-  constructor() {
+  // `mesh` is the PAIR tab: its hub connection carries what is shared here.
+  constructor(mesh) {
+    this.mesh = mesh;
+    this.sharing = localStorage.getItem("usage.share") === "1";
+    this.sharedAt = 0;
+    this.team = null; // { list, now, at }: what the hub holds, its clock then, ours then
+    this.teamAt = 0;
   }
 
   load(cx, force) {
@@ -110,6 +129,81 @@ export class UsageTab {
       if (quota) this.quotaAt = Date.now();
       this.busy = false;
       this.at = new Date();
+      cx.notify();
+      this.publish(cx);
+      this.fetchTeam(cx);
+    });
+  }
+
+  // The hub is set up and was there when PAIR last asked.
+  linked() {
+    const m = this.mesh;
+    return Boolean(m?.configured() && m.conn !== "disconnected" && m.conn !== "offline");
+  }
+
+  // Called every few seconds whatever tab is up; `shown` while this one is.
+  meshTick(cx, shown) {
+    if (checking() || !this.linked()) return;
+    const now = Date.now();
+    if (this.sharing && now - this.sharedAt >= SHARE_EVERY) {
+      this.sharedAt = now;
+      if (!this.at || now - this.at > STALE) this.load(cx); else this.publish(cx);
+    }
+    if (shown && now - this.teamAt >= TEAM_EVERY) this.fetchTeam(cx);
+  }
+
+  // What SHARE sends, and all of it: names, plans, percentages, reset times, token totals.
+  summary() {
+    const here = PROVIDERS.filter(p => this.found?.includes(p.id) && this[p.id] && !this[p.id].error);
+    return here.map(({ id, title }) => {
+      const s = this[id], groups = this.detail(id, s).quota?.groups ?? [];
+      const plan = (id === "claude" && this.plan) || groups.find(g => g.plan)?.plan;
+      return {
+        id, name: title, plan: plan ? String(plan).slice(0, 48) : null,
+        tokens_today: total(s.today), tokens_period: total(s.all),
+        limits: groups.flatMap(g => g.buckets.map(b => ({
+          group: g.at ? null : String(g.name ?? "").slice(0, 64) || null,
+          window: String(b.window || "limit").slice(0, 48),
+          used_percent: Math.min(100, Math.max(0, Math.round(b.used * 1000) / 10 || 0)),
+          resets_at: (b.reset && Date.parse(b.reset)) || null,
+          read_at: g.at || null,
+        }))).slice(0, 8),
+      };
+    });
+  }
+
+  // Failures are quiet: an older hub has no /api/usage, and one that is away is PAIR's to report.
+  publish(cx) {
+    if (!this.sharing || !this.found || !this.linked()) return;
+    this.sharedAt = Date.now();
+    const path = `/api/usage/${encodeURIComponent(this.mesh.user)}`;
+    cx.spawn(async () => { await this.mesh.api("PUT", path, { providers: this.summary() }).catch(() => {}); });
+  }
+
+  setSharing(on, cx) {
+    this.sharing = on;
+    try { localStorage.setItem("usage.share", on ? "1" : "0"); } catch { /* still on until a restart */ }
+    cx.notify();
+    if (on) {
+      if (this.found) this.publish(cx); else this.load(cx);
+    } else if (this.linked()) {
+      const path = `/api/usage/${encodeURIComponent(this.mesh.user)}`;
+      cx.spawn(async () => { await this.mesh.api("DELETE", path).catch(() => {}); });
+    }
+  }
+
+  fetchTeam(cx) {
+    if (!this.linked() || this.teamBusy) return;
+    this.teamAt = Date.now();
+    this.teamBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.mesh.api("GET", "/api/usage");
+        this.team = Array.isArray(r?.usage) ? { list: r.usage, now: r.now ?? Date.now(), at: Date.now() } : null;
+      } catch (e) {
+        this.team = null;
+      }
+      this.teamBusy = false;
       cx.notify();
     });
   }
@@ -280,15 +374,56 @@ export class UsageTab {
     if (q.text) return box.child(mono(q.text, G.ink, 10));
     return box.children(q.groups.map(g => v_flex().gap(4)
       .child(mono(g.name, G.muted, 10))
-      .children(g.buckets.map(b => {
-        const hot = b.used >= 0.85 ? G.red : b.used >= 0.6 ? G.amber : G.phosphor;
-        return v_flex().gap(2)
-          .child(h_flex().gap(8)
-            .child(div().flex_1().child(mono(b.window === "5h" ? "5-hour" : b.window, G.dim, 9.5)))
-            .child(mono(`${Math.round(b.used * 100)}% used`, hot, 10))
-            .child(mono(b.reset ? `resets in ${until(b.reset)} · ${clock(b.reset)}` : "not started", G.dim, 9.5)))
-          .child(meter(b.used, hot));
-      }))));
+      .children(g.buckets.map(b => this.bucket(b)))));
+  }
+
+  // One limit window: how much is used, when it resets, and a meter.
+  bucket(b) {
+    const hot = b.used >= 0.85 ? G.red : b.used >= 0.6 ? G.amber : G.phosphor;
+    return v_flex().gap(2)
+      .child(h_flex().gap(8)
+        .child(div().flex_1().child(mono(b.window === "5h" ? "5-hour" : b.window, G.dim, 9.5)))
+        .child(mono(`${Math.round(b.used * 100)}% used`, hot, 10))
+        .child(mono(b.reset ? `resets in ${until(b.reset)} · ${clock(b.reset)}` : "not started", G.dim, 9.5)))
+      .child(meter(b.used, hot));
+  }
+
+  // One CLI of a teammate, from the summary they shared: totals, then its limits
+  // under the same headings as here. A window whose reset has passed is empty again.
+  shared(p) {
+    const color = PROVIDERS.find(x => x.id === p.id)?.color ?? G.cyan;
+    const groups = [];
+    for (const l of Array.isArray(p.limits) ? p.limits : []) {
+      const name = l.read_at ? `as of ${clock(l.read_at)}` : l.group ?? "";
+      const over = Boolean(l.resets_at) && l.resets_at <= Date.now();
+      const b = { window: String(l.window ?? ""), used: over ? 0 : (Number(l.used_percent) || 0) / 100, reset: l.resets_at && !over ? new Date(l.resets_at).toISOString() : null };
+      if (groups.at(-1)?.name === name) groups.at(-1).buckets.push(b); else groups.push({ name, buckets: [b] });
+    }
+    return v_flex().gap(6).p(8).rounded(10).border_1().border_color(G.line).bg(G.track)
+      .child(h_flex().gap(8)
+        .child(div().flex_1().min_w(0).truncate().font_family(MONO).text_size(11).text_color(color).child(String(p.name ?? p.id ?? "?")))
+        .when(Boolean(p.plan), el => el.child(mono(`${p.plan} plan`, G.muted, 10)))
+        .child(mono(`${tokens(p.tokens_today)} today`, G.ink, 10)))
+      .when(p.tokens_period != null, el => el.child(mono(`${tokens(p.tokens_period)} in ${DAYS}d`, G.dim, 9.5)))
+      .children(groups.map(g => v_flex().gap(4)
+        .when(Boolean(g.name), el => el.child(mono(g.name, G.muted, 10)))
+        .children(g.buckets.map(b => this.bucket(b)))));
+  }
+
+  // Everyone else sharing on the hub. Nothing at all when the hub isn't set up,
+  // is away, or is an older one that doesn't keep usage.
+  teamSection() {
+    if (!this.team || !this.linked()) return null;
+    const others = this.team.list.filter(u => u?.owner && u.owner !== this.mesh.user);
+    return section("usage-team", "Team", mono(`${others.length} sharing`, G.dim, 10), (c) => {
+      if (!others.length) return c.child(empty("no one else is sharing their usage"));
+      return c.children(others.map(u => v_flex().gap(6)
+        .child(h_flex().gap(8)
+          .child(div().flex_1().min_w(0).truncate().font_family(MONO).text_size(11).text_color(G.ink).child(`@${u.owner}`))
+          .child(mono(`as of ${ago(this.team.now - u.updated_at + Date.now() - this.team.at)}`, G.dim, 9.5)))
+        .when(!u.providers?.length, el => el.child(mono("no agent CLI there", G.dim, 10)))
+        .children((u.providers ?? []).map(p => this.shared(p)))));
+    });
   }
 
   provider(id, title, data, right, body) {
@@ -316,8 +451,14 @@ export class UsageTab {
   render() {
     const top = h_flex().items_center().gap(6)
       .child(div().flex_1().child(mono(this.at ? `read ${this.at.toTimeString().slice(0, 5)} · local logs + CLI quotas` : "local logs + CLI quotas", G.dim, 10)))
+      .when(Boolean(this.mesh?.configured()), el => el.child(pill("use-share", "SHARE", G.phosphor, this.sharing)
+        .tooltip(hint(this.sharing
+          ? `Sharing with everyone on your Safa Mesh hub, about once a minute: ${SHARE_TIP} Click to stop and take it down.`
+          : `Share this machine's usage with everyone on your Safa Mesh hub: ${SHARE_TIP}`))
+        .on_click((_e, cx) => this.setSharing(!this.sharing, cx))))
       .child(pill("use-refresh", this.busy ? "…" : "↻", G.muted, false).on_click((_e, cx) => this.load(cx, true)));
-    if (!this.found) return v_flex().gap(10).child(top).child(empty("looking for agent CLIs…"));
+    const team = this.teamSection();
+    if (!this.found) return v_flex().gap(10).child(top).child(empty("looking for agent CLIs…")).when(Boolean(team), el => el.child(team));
     // Most used in the fortnight first; PROVIDERS' order settles a tie.
     const used = (p) => this[p.id]?.all ? total(this[p.id].all) : 0;
     const here = PROVIDERS.filter(p => this.found.includes(p.id)).sort((a, b) => used(b) - used(a) || PROVIDERS.indexOf(a) - PROVIDERS.indexOf(b));
@@ -334,6 +475,7 @@ export class UsageTab {
           .child(this.mix(s.all, color))
           .child(this.models(s.models, color)));
       }))
+      .when(Boolean(team), el => el.child(team))
       .when(missing.length > 0, el => el.child(mono(`not found here: ${missing.map(p => p.title).join(" · ")}`, G.dim, 10)));
   }
 }

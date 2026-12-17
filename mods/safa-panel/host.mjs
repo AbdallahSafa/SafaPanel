@@ -367,6 +367,12 @@ export function windowsScan(listed) {
     const id = slash(w.Path), had = apps.get(id);
     apps.set(id, { id, name: String(w.ProcessName).replace(/(Beta|64|32)$/i, ""), open: true, named: true, pids: [...had?.pids ?? [], String(w.Id)] });
   }
+  // An app's windows can belong to any of its processes, not only the one
+  // PowerShell calls its main window's: the thumbnails look through them all.
+  for (const p of list(listed.p)) {
+    const app = p.ProcessId && p.ExecutablePath ? apps.get(slash(p.ExecutablePath)) : null;
+    if (app && !app.pids.includes(String(p.ProcessId))) app.pids.push(String(p.ProcessId));
+  }
   return { procs, terminal: [], apps: [...apps.values()] };
 }
 
@@ -400,10 +406,223 @@ function processes() {
 
 // --- Things only one system has ---
 
-// Thumbnails of app windows (shots.sh): macOS only, nothing elsewhere.
+// Windows' side of the thumbnails, in C# because only it can reach the window
+// calls. Run(folder, "key=pid,pid"...) answers shots.sh's lines: for each key
+// the biggest window on show among those processes (minimised ones don't
+// count; one on this desktop first), pictured with PrintWindow's
+// PW_RENDERFULLCONTENT (2), which also works while the window is covered.
+// Windows PowerShell 5.1 compiles this as C# 5 with System.dll and
+// System.Drawing only: no newer syntax, no LINQ, no HashSet.
+export const SHOTS_CS = String.raw`using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class SafaShots {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left, Top, Right, Bottom; }
+  public delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc each, IntPtr lParam);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
+  [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+  [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT value, int size);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveFileEx(string from, string to, int flags);
+
+  // Sizes are asked the way the window itself counts pixels, so a window that
+  // Windows scales (one that ignores the display's DPI) still fills its picture.
+  static IntPtr Enter(IntPtr hwnd) {
+    try {
+      IntPtr context = GetWindowDpiAwarenessContext(hwnd);
+      if (context != IntPtr.Zero) return SetThreadDpiAwarenessContext(context);
+    } catch (Exception) { }
+    return IntPtr.Zero;
+  }
+  static void Leave(IntPtr before) {
+    if (before == IntPtr.Zero) return;
+    try { SetThreadDpiAwarenessContext(before); } catch (Exception) { }
+  }
+  static bool Rect(IntPtr hwnd, out RECT rect) {
+    IntPtr before = Enter(hwnd);
+    try { return GetWindowRect(hwnd, out rect); } finally { Leave(before); }
+  }
+
+  public static string Run(string folder, string[] wanted) {
+    // Real pixels on a scaled display: per monitor (Windows 10 1703), else the older call.
+    try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
+    catch (Exception) { try { SetProcessDPIAware(); } catch (Exception) { } }
+    folder = Path.GetFullPath(folder);
+    Directory.CreateDirectory(folder);
+    List<IntPtr> windows = new List<IntPtr>();
+    EnumProc each = delegate(IntPtr hwnd, IntPtr lParam) { windows.Add(hwnd); return true; };
+    EnumWindows(each, IntPtr.Zero);
+    GC.KeepAlive(each);
+    StringBuilder said = new StringBuilder();
+    foreach (string one in wanted) {
+      int cut = one.IndexOf('=');
+      if (cut < 1) continue;
+      string key = one.Substring(0, cut), line;
+      try { line = Shot(folder, key, "," + one.Substring(cut + 1) + ",", windows); }
+      catch (Exception) { line = "denied"; }
+      said.Append(key).Append('\t').Append(line).Append('\n');
+    }
+    return said.ToString();
+  }
+
+  static string Shot(string folder, string key, string pids, List<IntPtr> windows) {
+    IntPtr best = IntPtr.Zero;
+    RECT at = new RECT();
+    long most = 0;
+    foreach (IntPtr hwnd in windows) {
+      uint pid;
+      GetWindowThreadProcessId(hwnd, out pid);
+      if (pid == 0 || pids.IndexOf("," + pid + ",") < 0) continue;
+      if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) continue;
+      RECT rect;
+      if (!Rect(hwnd, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top) continue;
+      long size = (long)(rect.Right - rect.Left) * (rect.Bottom - rect.Top);
+      // Cloaked (14): on another virtual desktop, or a suspended Store app.
+      int cloaked = 0;
+      try { if (DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) != 0) cloaked = 0; } catch (Exception) { cloaked = 0; }
+      if (cloaked == 0) size += 1L << 40;
+      if (size > most) { most = size; best = hwnd; at = rect; }
+    }
+    if (best == IntPtr.Zero) return "none";
+
+    StringBuilder text = new StringBuilder(512);
+    GetWindowText(best, text, text.Capacity);
+    StringBuilder title = new StringBuilder();
+    foreach (char c in text.ToString()) title.Append(char.IsControl(c) ? ' ' : c);
+    int width = at.Right - at.Left, height = at.Bottom - at.Top;
+    string state = "denied";
+    // A program that stopped answering would keep PrintWindow waiting.
+    if (!IsHungAppWindow(best)) {
+      IntPtr before = Enter(best);
+      try {
+        using (Bitmap shot = Grab(best, at)) {
+          if (shot != null) {
+            width = shot.Width;
+            height = shot.Height;
+            if (!Blank(shot)) { Save(shot, Path.Combine(folder, key + ".jpg"), 720); state = "ok"; }
+          }
+        }
+      }
+      catch (Exception) { state = "denied"; }
+      finally { Leave(before); }
+    }
+    return state + "\t" + width + "\t" + height + "\t" + title.ToString().Trim();
+  }
+
+  static Bitmap Grab(IntPtr hwnd, RECT at) {
+    int width = at.Right - at.Left, height = at.Bottom - at.Top;
+    Bitmap full = new Bitmap(width, height, PixelFormat.Format32bppRgb);
+    try {
+      bool drawn;
+      using (Graphics g = Graphics.FromImage(full)) {
+        IntPtr hdc = g.GetHdc();
+        try { drawn = PrintWindow(hwnd, hdc, 2); } finally { g.ReleaseHdc(hdc); }
+      }
+      if (!drawn) { full.Dispose(); return null; }
+      // A window's rectangle has an unseen border for resizing: cut it off.
+      // Frame bounds (9) are always in real pixels, so only an edge-sized difference is one.
+      RECT frame;
+      if (DwmGetWindowAttribute(hwnd, 9, out frame, Marshal.SizeOf(typeof(RECT))) == 0) {
+        int left = frame.Left - at.Left, top = frame.Top - at.Top, right = at.Right - frame.Right, bottom = at.Bottom - frame.Bottom;
+        bool edges = left >= 0 && top >= 0 && right >= 0 && bottom >= 0 && left <= 32 && top <= 32 && right <= 32 && bottom <= 32;
+        if (edges && left + top + right + bottom > 0 && width - left - right > 0 && height - top - bottom > 0) {
+          Bitmap seen = full.Clone(new Rectangle(left, top, width - left - right, height - top - bottom), full.PixelFormat);
+          full.Dispose();
+          return seen;
+        }
+      }
+      return full;
+    }
+    catch (Exception) { full.Dispose(); throw; }
+  }
+
+  // All black: what a window that can't be pictured gives.
+  static bool Blank(Bitmap shot) {
+    for (int y = 0; y < 24; y++)
+      for (int x = 0; x < 24; x++)
+        if ((shot.GetPixel(x * (shot.Width - 1) / 23, y * (shot.Height - 1) / 23).ToArgb() & 0xFFFFFF) != 0) return false;
+    return true;
+  }
+
+  // At most max pixels a side, written beside the picture and then moved over
+  // it, so a half-written file is never shown.
+  static void Save(Bitmap shot, string file, int max) {
+    double scale = Math.Min(1.0, (double)max / Math.Max(shot.Width, shot.Height));
+    int width = Math.Max(1, (int)Math.Round(shot.Width * scale)), height = Math.Max(1, (int)Math.Round(shot.Height * scale));
+    string part = file + ".part";
+    using (Bitmap small = new Bitmap(width, height, PixelFormat.Format24bppRgb)) {
+      using (Graphics g = Graphics.FromImage(small))
+      using (ImageAttributes edge = new ImageAttributes()) {
+        edge.SetWrapMode(WrapMode.TileFlipXY);
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.DrawImage(shot, new Rectangle(0, 0, width, height), 0, 0, shot.Width, shot.Height, GraphicsUnit.Pixel, edge);
+      }
+      ImageCodecInfo jpeg = null;
+      foreach (ImageCodecInfo codec in ImageCodecInfo.GetImageEncoders())
+        if (codec.FormatID == ImageFormat.Jpeg.Guid) jpeg = codec;
+      using (EncoderParameters quality = new EncoderParameters(1)) {
+        quality.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
+        small.Save(part, jpeg, quality);
+      }
+    }
+    // 1: MOVEFILE_REPLACE_EXISTING.
+    if (!MoveFileEx(part, file, 1)) { File.Delete(part); throw new IOException("The picture could not be put in place."); }
+  }
+}`;
+
+// A PowerShell string. Any of its single quotes ends one, the curly ones too: each is doubled.
+export const psQuote = (s) => `'${String(s).replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
+
+// PowerShell's -EncodedCommand: the script survives the command line whatever quotes it has.
+export const psEncoded = (script) => Buffer.from(script, "utf16le").toString("base64");
+
+// The script that takes the pictures: <out-dir> <key>=<pid>[,<pid>...]...
+// `source` is SHOTS_CS in a file: with every app's processes named, the two
+// together would not fit on a command line. A key names a file, so one that
+// couldn't is left out.
+export function shotsScript(source, [out, ...wanted]) {
+  const asked = wanted.filter(w => /^[^\\/:*?"<>|=\s]+=\d*(,\d+)*$/.test(w));
+  return `$ErrorActionPreference='SilentlyContinue'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+Add-Type -IgnoreWarnings -ReferencedAssemblies System.Drawing -LiteralPath ${psQuote(source)}
+[Console]::Out.Write([SafaShots]::Run(${psQuote(out)}, [string[]]@(${asked.map(psQuote).join(", ")})))`;
+}
+
+// What a shots program printed, as the panel reads it: whole lines only, ending in a plain newline.
+export const shotLines = (text) => String(text ?? "").replace(/^﻿/, "").split(/\r?\n/)
+  .filter(l => /^[^\t]+\t(ok|denied|none)(\t|$)/.test(l)).map(l => `${l}\n`).join("");
+
+// Thumbnails of app windows: shots.sh on macOS, SHOTS_CS on Windows, nothing elsewhere.
 function shots(args) {
-  if (!MAC) return "";
-  try { return run("sh", [path.join(here, "shots.sh"), ...args]); } catch (e) { return e.stdout ?? ""; }
+  if (!args[0] || !(MAC || WIN)) return "";
+  try {
+    if (MAC) return run("sh", [path.join(here, "shots.sh"), ...args]);
+    // Add-Type compiles a .cs file; it is written again only when this one changed.
+    const source = path.join(os.tmpdir(), "safa-panel-shots.cs");
+    let had = null;
+    try { had = fs.readFileSync(source, "utf8"); } catch { /* not there yet */ }
+    if (had !== SHOTS_CS) fs.writeFileSync(source, SHOTS_CS);
+    return shotLines(run("powershell", ["-NoProfile", "-NonInteractive", "-EncodedCommand", psEncoded(shotsScript(source, args))], { timeout: 25000 }));
+  } catch (e) { return MAC ? e.stdout ?? "" : shotLines(e.stdout); }
 }
 
 // Opens a web address, or an app (macOS: its bundle, which also brings an open
@@ -439,7 +658,7 @@ const COMMANDS = {
   "codex-rpc": codexRpc,                          // the reply to one app-server request
   "mcp-call": async (args) => lines(await mcpCall(args)),
   scan: () => ({ platform: process.platform, ...processes(), calls: calls() }),
-  shots,                                          // shots.sh's lines
+  shots,                                          // <out-dir> key=pids... → shots.sh's lines
   open,                                           // <url> | <app> app
   run: passthrough,                               // <cli> [args...]
 };

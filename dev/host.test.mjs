@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { claudeUsage, codexUsage, grokUsage, agyUsage, skills, calls, which, quoteWin, windowsScan, hourOf } from "../mods/safa-panel/host.mjs";
+import { claudeUsage, codexUsage, grokUsage, agyUsage, skills, calls, which, quoteWin, windowsScan, hourOf, psQuote, psEncoded, shotsScript, shotLines, SHOTS_CS } from "../mods/safa-panel/host.mjs";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "safa-host-"));
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); return file; };
@@ -138,5 +138,48 @@ describe("Windows pieces", () => {
     // PowerShell 5.1's other shapes: a wrapped array, and a lone item.
     assert.equal(windowsScan({ p: { value: [{ ProcessId: 1, ParentProcessId: 0 }], Count: 1 } }).procs.length, 1);
     assert.equal(windowsScan({ p: { ProcessId: 1, ParentProcessId: 0 } }).procs.length, 1);
+  });
+
+  it("gives an app every process of its program, the ones with a window first", () => {
+    const exe = "C:\\Apps\\Blender\\blender.exe";
+    const r = windowsScan({
+      p: [{ ProcessId: 31, ParentProcessId: 30, ExecutablePath: exe }, { ProcessId: 30, ParentProcessId: 4, ExecutablePath: exe }, { ProcessId: 40, ParentProcessId: 4, ExecutablePath: "C:\\other.exe" }],
+      w: { Id: 30, ProcessName: "blender", Path: exe },
+    });
+    assert.deepEqual(r.apps.map(a => a.pids), [["30", "31"]]);
+  });
+});
+
+describe("Windows thumbnails", () => {
+  it("quotes PowerShell strings and encodes a script for -EncodedCommand", () => {
+    assert.equal(psQuote("C:\\Users\\a b\\x"), "'C:\\Users\\a b\\x'");
+    assert.equal(psQuote("it's $(calc) `n"), "'it''s $(calc) `n'");
+    assert.equal(psQuote("O\u2019Neil"), "'O\u2019\u2019Neil'", "a curly quote ends a PowerShell string too");
+    assert.equal(Buffer.from(psEncoded("Write-Output 'é'"), "base64").toString("utf16le"), "Write-Output 'é'");
+  });
+
+  it("builds one script for every app, leaving out what isn't key=pids", () => {
+    const script = shotsScript("C:\\Temp\\safa-panel-shots.cs", ["C:\\Users\\O'Neil\\herdr/mods/safa-panel-shots", "blender=12,13", "robloxstudio=", "bad/key=1", "..\\up=1", "x=1;calc", "x=$(calc)", "nopids"]);
+    const lines = script.split("\n");
+    assert.equal(lines.length, 4);
+    assert.equal(lines[2], "Add-Type -IgnoreWarnings -ReferencedAssemblies System.Drawing -LiteralPath 'C:\\Temp\\safa-panel-shots.cs'");
+    assert.equal(lines[3], "[Console]::Out.Write([SafaShots]::Run('C:\\Users\\O''Neil\\herdr/mods/safa-panel-shots', [string[]]@('blender=12,13', 'robloxstudio=')))");
+    assert.ok(shotsScript("s.cs", ["out"]).endsWith("[string[]]@()))"), "no apps is an empty list");
+    // Chrome-sized: many apps with many processes still fit on a Windows command line (32767).
+    const many = Array.from({ length: 20 }, (_, i) => `app${i}=${Array.from({ length: 60 }, (_, j) => 10000 + j).join(",")}`);
+    assert.ok(psEncoded(shotsScript("C:\\Temp\\safa-panel-shots.cs", ["C:\\out", ...many])).length < 30000);
+  });
+
+  it("keeps the C# to what Windows PowerShell 5.1 compiles", () => {
+    assert.ok(!/[^\x00-\x7F]/.test(SHOTS_CS), "plain ASCII, whatever encoding the compiler assumes");
+    for (const newer of [/\$"/, /\?\./, /=>/, /\bout var\b/, /\bnameof\(/, /\busing System\.Linq\b/, /\bHashSet</]) assert.ok(!newer.test(SHOTS_CS), String(newer));
+    for (const [open, close] of ["{}", "()", "[]"]) assert.equal(SHOTS_CS.split(open).length, SHOTS_CS.split(close).length, `${open}${close} balance`);
+    for (const call of ["EnumWindows", "GetWindowThreadProcessId", "IsIconic", "PrintWindow(hwnd, hdc, 2)", "MoveFileEx(part, file, 1)", "720"]) assert.ok(SHOTS_CS.includes(call), call);
+  });
+
+  it("passes on whole lines only, with plain newlines", () => {
+    const said = "\uFEFFblender\tok\t1280\t720\tscene.blend - Blender\r\nrobloxstudio\tnone\r\ncode\tdenied\t800\t600\t\r\nAdd-Type : error\r\nhalf\to";
+    assert.equal(shotLines(said), "blender\tok\t1280\t720\tscene.blend - Blender\nrobloxstudio\tnone\ncode\tdenied\t800\t600\t\n");
+    assert.equal(shotLines(undefined), "");
   });
 });

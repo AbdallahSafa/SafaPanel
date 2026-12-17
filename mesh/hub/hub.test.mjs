@@ -1390,6 +1390,245 @@ describe('Agent screen previews', () => {
   });
 });
 
+// --- 2c. Shared usage summaries (memory only) ---
+
+describe('Shared usage summaries', () => {
+  const TOKEN = 'usage-summary-token-0123456789';
+  const MAX_AGE_MS = 15 * 60000;
+  let hub;
+  let info;
+  let clock = 5_000_000;
+
+  before(async () => {
+    hub = createHub({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: ':memory:',
+      token: TOKEN,
+      heartbeatIntervalMs: 0,
+      now: () => clock,
+    });
+    info = await hub.listen();
+  });
+
+  after(async () => {
+    await hub.close();
+  });
+
+  async function api(method, pathname, { body, token = TOKEN } = {}) {
+    const headers = {};
+    if (token !== null) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const res = await fetch(`${info.url}${pathname}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, json: await res.json() };
+  }
+
+  const claude = (over = {}) => ({
+    id: 'claude',
+    name: 'Claude Code',
+    plan: 'max',
+    tokens_today: 1200000,
+    tokens_period: 9000000,
+    limits: [
+      { window: '5h', used_percent: 42, resets_at: 6_000_000, read_at: 4_900_000 },
+      { window: 'weekly', used_percent: 7.5, resets_at: null },
+    ],
+    ...over,
+  });
+  const owners = async () => (await api('GET', '/api/usage')).json.usage.map((u) => u.owner);
+
+  it('requires the bearer token on every usage route', async () => {
+    for (const [method, pathname] of [['GET', '/api/usage'], ['PUT', '/api/usage/safa'], ['DELETE', '/api/usage/safa']]) {
+      for (const token of [null, 'X'.repeat(TOKEN.length)]) {
+        const res = await api(method, pathname, {
+          token,
+          body: method === 'PUT' ? { providers: [claude()] } : undefined,
+        });
+        assert.equal(res.status, 401, `${method} with token ${token}`);
+      }
+    }
+    assert.deepEqual(await owners(), [], 'an unauthorized PUT must not store anything');
+  });
+
+  it('stores, lists, replaces and deletes one summary per owner', async () => {
+    const put = await api('PUT', '/api/usage/safa', { body: { providers: [claude()] } });
+    assert.equal(put.status, 200);
+    assert.deepEqual(put.json, { ok: true });
+    clock += 1000;
+    await api('PUT', '/api/usage/omar', { body: { providers: [] } });
+    await api('PUT', '/api/usage/safa', { body: { providers: [claude({ tokens_today: 5.4 })] } });
+
+    const got = await api('GET', '/api/usage');
+    assert.equal(got.status, 200);
+    assert.equal(got.json.now, clock);
+    assert.deepEqual(got.json.usage, [
+      { owner: 'omar', providers: [], updated_at: clock },
+      {
+        owner: 'safa',
+        providers: [{
+          id: 'claude',
+          name: 'Claude Code',
+          plan: 'max',
+          tokens_today: 5,
+          tokens_period: 9000000,
+          limits: [
+            { group: null, window: '5h', used_percent: 42, resets_at: 6_000_000, read_at: 4_900_000 },
+            { group: null, window: 'weekly', used_percent: 7.5, resets_at: null, read_at: null },
+          ],
+        }],
+        updated_at: clock,
+      },
+    ]);
+
+    assert.equal((await api('DELETE', '/api/usage/safa')).status, 200);
+    assert.deepEqual(await owners(), ['omar']);
+    // Deleting what is not there is fine too.
+    assert.equal((await api('DELETE', '/api/usage/safa')).status, 200);
+    assert.equal((await api('DELETE', '/api/usage/omar')).status, 200);
+    assert.equal((await api('POST', '/api/usage', { body: {} })).status, 405);
+    assert.equal((await api('GET', '/api/usage/safa')).status, 405);
+  });
+
+  it('keeps only the fields it knows', async () => {
+    const res = await api('PUT', '/api/usage/safa', {
+      body: {
+        prompt: 'SECRET-PROMPT',
+        providers: [{
+          ...claude(),
+          account: 'SECRET-ACCOUNT',
+          limits: [{ window: '5h', used_percent: 1, note: 'SECRET-NOTE' }],
+        }],
+      },
+    });
+    assert.equal(res.status, 200);
+    const stored = JSON.stringify((await api('GET', '/api/usage')).json);
+    assert.ok(!stored.includes('SECRET'), stored);
+    await api('DELETE', '/api/usage/safa');
+  });
+
+  it('rejects malformed and oversized summaries, and bad owners', async () => {
+    const bad = [
+      {},
+      { providers: 'claude' },
+      { providers: [null] },
+      { providers: Array.from({ length: 9 }, () => claude()) },
+      { providers: [claude({ name: '' })] },
+      { providers: [claude({ name: 'x'.repeat(49) })] },
+      { providers: [claude({ plan: 7 })] },
+      { providers: [claude({ tokens_today: -1 })] },
+      { providers: [claude({ tokens_today: '12' })] },
+      { providers: [claude({ tokens_period: 'lots' })] },
+      { providers: [claude({ limits: 'none' })] },
+      { providers: [claude({ limits: Array.from({ length: 9 }, () => ({ window: '5h', used_percent: 1 })) })] },
+      { providers: [claude({ limits: [{ window: '5h', used_percent: 101 }] })] },
+      { providers: [claude({ limits: [{ window: '5h', used_percent: -1 }] })] },
+      { providers: [claude({ limits: [{ window: '', used_percent: 1 }] })] },
+      { providers: [claude({ limits: [{ window: '5h', used_percent: 1, resets_at: 'soon' }] })] },
+    ];
+    for (const body of bad) {
+      const res = await api('PUT', '/api/usage/safa', { body });
+      assert.equal(res.status, 400, JSON.stringify(body).slice(0, 120));
+      assert.equal(res.json.error.code, 'validation_error');
+    }
+    const big = await api('PUT', '/api/usage/safa', {
+      body: { providers: [claude()], padding: 'x'.repeat(8192) },
+    });
+    assert.equal(big.status, 413);
+    assert.deepEqual(await owners(), []);
+
+    for (const owner of ['a b', 'a,b', 'x'.repeat(65)]) {
+      for (const method of ['PUT', 'DELETE']) {
+        const res = await api(method, `/api/usage/${encodeURIComponent(owner)}`, {
+          body: method === 'PUT' ? { providers: [] } : undefined,
+        });
+        assert.equal(res.status, 400, `${method} ${owner}`);
+      }
+    }
+  });
+
+  it('expires a summary 15 minutes after it was last sent', async () => {
+    await api('PUT', '/api/usage/old', { body: { providers: [claude()] } });
+    clock += 60000;
+    await api('PUT', '/api/usage/new', { body: { providers: [claude()] } });
+    clock += MAX_AGE_MS - 60000;
+    assert.deepEqual(await owners(), ['new', 'old'], 'exactly at the limit is still fresh');
+    clock += 1;
+    assert.deepEqual(await owners(), ['new']);
+    // Sending again keeps it alive.
+    await api('PUT', '/api/usage/new', { body: { providers: [] } });
+    clock += MAX_AGE_MS;
+    assert.deepEqual(await owners(), ['new']);
+    clock += 1;
+    assert.deepEqual(await owners(), []);
+  });
+
+  it('honours the usageMaxAgeMs option', async () => {
+    let t = 0;
+    const shortHub = createHub({
+      host: '127.0.0.1',
+      port: 0,
+      token: TOKEN,
+      heartbeatIntervalMs: 0,
+      usageMaxAgeMs: 100,
+      now: () => t,
+    });
+    const shortInfo = await shortHub.listen();
+    try {
+      const call = async (method, body) => {
+        const res = await fetch(`${shortInfo.url}/api/usage${method === 'PUT' ? '/safa' : ''}`, {
+          method,
+          headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        return res.json();
+      };
+      await call('PUT', { providers: [] });
+      t = 100;
+      assert.equal((await call('GET')).usage.length, 1);
+      t = 101;
+      assert.equal((await call('GET')).usage.length, 0);
+    } finally {
+      await shortHub.close();
+    }
+  });
+
+  it('holds at most 200 owners, stores nothing in SQLite and broadcasts nothing', async () => {
+    const sent = [];
+    const realBroadcast = hub.ws.broadcast;
+    hub.ws.broadcast = (event) => {
+      sent.push(event.type);
+      return realBroadcast(event);
+    };
+    try {
+      for (let i = 0; i < 200; i++) {
+        const res = await api('PUT', `/api/usage/u${i}`, { body: { providers: [claude({ name: 'SECRET-USAGE-NAME' })] } });
+        assert.equal(res.status, 200);
+      }
+      const full = await api('PUT', '/api/usage/one-more', { body: { providers: [] } });
+      assert.equal(full.status, 429);
+      assert.equal(full.json.error.code, 'too_many');
+      // Someone already in can still update theirs.
+      assert.equal((await api('PUT', '/api/usage/u0', { body: { providers: [] } })).status, 200);
+      assert.deepEqual(sent, []);
+
+      const tables = hub.db.sqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all();
+      for (const { name } of tables) {
+        assert.ok(!/usage/i.test(name), name);
+        const rows = hub.db.sqlite.prepare(`SELECT * FROM "${name}"`).all();
+        assert.ok(!JSON.stringify(rows).includes('SECRET-USAGE-NAME'), name);
+      }
+    } finally {
+      hub.ws.broadcast = realBroadcast;
+    }
+  });
+});
+
 // --- 3. CLI & Executable safa-hub Tests ---
 
 describe('CLI flags, --init, and mesh/bin/safa-hub binary', () => {

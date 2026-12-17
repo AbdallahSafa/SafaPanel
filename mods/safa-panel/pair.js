@@ -4,9 +4,9 @@ import { Buffer } from "buffer";
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { mkdir } from "fs/promises";
-import { exec, hc, terminals, panes, run, home, checking, notify, readTextFile, writeTextFile, setShared } from "herdr";
+import { exec, hc, terminals, panes, run, home, checking, notify, readTextFile, writeTextFile, shared, setShared } from "herdr";
 import { WebSocket } from "websocket";
-import { G, MONO, section, mono, pill, empty, basename } from "./ui.js";
+import { G, MONO, section, mono, pill, empty, basename, hint } from "./ui.js";
 import { ROLES, meshOf } from "./agents.js";
 
 const KEYCHAIN_SERVICE = "safa-mesh-token";
@@ -24,7 +24,9 @@ const DELIVER_MAX = 8000;
 // answering each other can't run away; the rest wait their turn.
 const AUTO_PER_MINUTE = 6;
 // A shared screen: the last lines of an agent's terminal, sent this often while it changes.
-const SCREEN_LINES = 40;
+const SCREEN_LINES = 200;
+// PEEK shows this many of them in the panel; EXPAND shows them all in an overlay.
+const PEEK_LINES = 24;
 const SCREEN_EVERY = 10000;
 
 function stored(key, fallback) {
@@ -1042,12 +1044,29 @@ export class PairTab {
     });
   }
 
-  // Fetches the screens shared in the shown channel, for the roster's hover and PEEK.
+  // What the expanded view (the safa-screen overlay) shows for a member.
+  screenCard(id) {
+    const screen = this.screens.get(id);
+    const m = (this.snapshot?.members ?? []).find(x => x.member_id === id);
+    const where = m ? [m.status || "idle", m.branch && `⎇ ${m.branch}`, m.doing].filter(Boolean).join(" · ") : "";
+    return { id, name: m?.name || m?.terminal || id, where, text: screen?.text ?? null, at: screen?.at ?? null };
+  }
+
+  // A partner agent's whole screen, large, over the Herdr window. The overlay
+  // clears shared "mesh.screen" when it closes, which is how an open one is told.
+  expandScreen(id) {
+    const open = shared("mesh.screen");
+    setShared("mesh.screen", this.screenCard(id));
+    // The same agent again toggles it, which also recovers from a stale mark.
+    if (!open || open.id === id) run("mod.open", { name: "safa-screen" });
+  }
+
+  // Fetches the screens shared in the shown channel, for the roster's PEEK.
   fetchScreens(cx) {
     const snap = this.currentSnapshot();
     if (checking() || !snap || this.fetchingScreens) return;
-    const shared = (snap.screens ?? []).filter(id => !id.startsWith(`${this.user}/`));
-    const wanted = this.peeking && !shared.includes(this.peeking) ? [...shared, this.peeking] : shared;
+    const theirs = (snap.screens ?? []).filter(id => !id.startsWith(`${this.user}/`));
+    const wanted = this.peeking && !theirs.includes(this.peeking) ? [...theirs, this.peeking] : theirs;
     for (const id of this.screens.keys()) if (!wanted.includes(id)) this.screens.delete(id);
     if (!wanted.length) return;
     const channelId = snap.channel.id;
@@ -1064,6 +1083,12 @@ export class PairTab {
         }
       } finally {
         this.fetchingScreens = false;
+        // An open expanded view follows its agent's screen.
+        const open = shared("mesh.screen");
+        if (open?.id) {
+          const next = this.screenCard(open.id);
+          if (next.text !== open.text || next.at !== open.at || next.where !== open.where) setShared("mesh.screen", next);
+        }
         cx.notify();
       }
     });
@@ -1327,7 +1352,7 @@ export class PairTab {
         .child(pill("mesh-connect", this.busy ? "CONNECTING…" : (isEdit ? "SAVE & RECONNECT" : "CONNECT"), G.phosphor, true)
           .on_click((_e, cx) => this.saveConfig(cx)))
         .when(isEdit, el => el.child(pill("mesh-forget", "FORGET TOKEN", G.red, false)
-          .tooltip(this.tokenInFile ? "Remove token from config.json and disconnect" : "Remove token from macOS Keychain and disconnect")
+          .tooltip(hint(this.tokenInFile ? "Remove token from config.json and disconnect" : "Remove token from macOS Keychain and disconnect"))
           .on_click((_e, cx) => this.forgetToken(cx)))))
       .when(Boolean(this.configError), el => el.child(mono(this.configError, G.red, 10.5)))
       .child(v_flex().gap(4).pt(4).border_t_1().border_color(G.line)
@@ -1348,20 +1373,20 @@ export class PairTab {
     }[this.conn] ?? { color: G.dim, label: "OFF", tip: "" };
 
     return h_flex().items_center().gap(6)
-      .child(h_flex().id("mesh-conn-ind").items_center().gap(5).tooltip(connMeta.tip)
+      .child(h_flex().id("mesh-conn-ind").items_center().gap(5).tooltip(hint(connMeta.tip))
         .child(div().w(7).h(7).rounded_full().bg(connMeta.color)
           .when(this.conn === "connecting", el => el.loop("opacity", { from: 0.3, to: 1, period: 900 })))
         .child(mono(connMeta.label, connMeta.color, 9.5)))
       .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(10).text_color(G.dim)
         .child(`@${this.user} · ${this.url.replace(/^https?:\/\//i, "")}`))
       .child(pill("mesh-refresh", this.busy ? "…" : "↻", G.muted, false).px(7)
-        .tooltip("Refresh channels & sync presence")
+        .tooltip(hint("Refresh channels & sync presence"))
         .on_click((_e, cx) => {
           cx.spawn(async (cx) => { await this.refreshAll(cx); });
           this.syncPresence(cx, true);
         }))
       .child(pill("mesh-settings", "⚙", G.cyan, this.showSettings).px(7)
-        .tooltip("Hub settings & Keychain token")
+        .tooltip(hint("Hub settings & Keychain token"))
         .on_click((_e, cx) => {
           this.showSettings = !this.showSettings;
           this.configError = null;
@@ -1387,13 +1412,13 @@ export class PairTab {
           const tip = [`#${ch.id}`, ch.title, ch.description, `${ch.member_count ?? 0} agents · ${ch.context_count ?? 0} notes`, ch.archived ? "(archived)" : ""]
             .filter(Boolean).join(" — ");
           return pill(`ch-${ch.id}`, label, color, isSel)
-            .tooltip(tip)
+            .tooltip(hint(tip))
             .on_click((_e, cx) => this.selectChannel(ch.id, cx));
         }))
         .child(pill("ch-new-btn", this.showNewChannel ? "✕ NEW" : "+ NEW", G.phosphor, this.showNewChannel)
           .on_click((_e, cx) => { this.showNewChannel = !this.showNewChannel; cx.notify(); }))
         .child(pill("ch-arch-toggle", this.showArchived ? "HIDE ARCH" : "ARCHIVED", G.dim, this.showArchived)
-          .tooltip("Show or hide archived channels")
+          .tooltip(hint("Show or hide archived channels"))
           .on_click((_e, cx) => {
             this.showArchived = !this.showArchived;
             cx.spawn(async (cx) => { await this.refreshAll(cx); });
@@ -1452,9 +1477,9 @@ export class PairTab {
 
       return v_flex().id(`mbr-${m.member_id}`).gap(3).px(8).py(6).rounded(10).cursor_pointer()
         .hover(s => s.bg(G.glassHi))
-        .tooltip(isMine
+        .tooltip(hint(isMine
           ? `Your agent (${m.terminal}) — click to focus`
-          : `${m.name || m.terminal} (${m.member_id}) · ${where}\n${screen ? `\n${screen.text.split("\n").slice(-14).join("\n")}\n\nas of ${timeAgo(screen.at) || "now"} · ` : shares ? "\n" : "\n(not sharing its screen) · "}click to target in compose`)
+          : `${m.name || m.terminal} (${m.member_id}) · ${where}\n${shares ? "PEEK shows its screen" : "Not sharing its screen"} · click to target in compose`))
         .on_click((_e, cx) => {
           if (isMine) run("agent.focus", { terminal: m.terminal });
           else { this.composeTarget = m.member_id; this.setFlash(`Composing to ${m.member_id}`, cx); }
@@ -1467,12 +1492,16 @@ export class PairTab {
             .font_family(MONO).text_size(9).text_color(role.color).child(role.short))
           .child(mono(isMine ? `you/${short(m.terminal, 14)}` : `@${short(m.owner, 14)}`, isMine ? G.phosphor : G.violet, 9.5).flex_none())
           .when(shares, el => el.child(pill(`peek-${m.member_id}`, peeking ? "▾ PEEK" : "▸ PEEK", G.violet, peeking).text_size(9).px(6).flex_none()
-            .tooltip(peeking ? "Hide its screen" : "Keep its screen open here")
+            .tooltip(hint(peeking ? "Hide its screen" : "Keep its screen open here"))
             .on_click((_e, cx) => { this.peeking = peeking ? null : m.member_id; this.fetchScreens(cx); cx.notify(); }))))
         .when(peeking, el => el.child(v_flex().ml(14).p(7).rounded(8).bg(G.base).border_1().border_color(`${G.violet}55`)
-          .children((screen?.text ?? "waiting for its screen…").split("\n").slice(-24).map(line =>
+          .children((screen?.text ?? "waiting for its screen…").split("\n").slice(-PEEK_LINES).map(line =>
             div().truncate().font_family(MONO).text_size(8.5).text_color(G.muted).child(line || " ")))
-          .when(Boolean(screen), e => e.child(mono(`as of ${timeAgo(screen?.at) || "now"}`, G.dim, 8.5).pt(3)))))
+          .when(Boolean(screen), e => e.child(h_flex().items_center().gap(6).pt(3)
+            .child(mono(`as of ${timeAgo(screen?.at) || "now"}`, G.dim, 8.5).flex_1())
+            .child(pill(`peek-expand-${m.member_id}`, "⤢ EXPAND", G.violet, false).text_size(9).px(6).flex_none()
+              .tooltip(hint("Open its whole screen in a large window"))
+              .on_click(() => this.expandScreen(m.member_id)))))))
         .child(h_flex().flex_wrap().items_center().gap(6).pl(14)
           .child(mono(`${m.status || "idle"}${seenAge}`, statusColor, 9.5))
           .when(Boolean(m.branch), el => el.child(mono(`⎇ ${short(m.branch, 28)}`, G.cyan, 9.5)))
@@ -1480,7 +1509,7 @@ export class PairTab {
         .when(agentClaims.length > 0, el => el.child(h_flex().flex_wrap().gap(4).pl(14)
           .children(agentClaims.map((c, idx) => div().id(`clm-${m.member_id}-${idx}`).px(6).py(1).rounded_full().bg(`${G.amber}1f`).border_1().border_color(`${G.amber}66`)
             .font_family(MONO).text_size(9).text_color(G.amber)
-            .tooltip(c.note ? `${c.scope}: ${c.note}` : `Claimed by ${m.member_id}`)
+            .tooltip(hint(c.note ? `${c.scope}: ${c.note}` : `Claimed by ${m.member_id}`))
             .child(`⚑ ${c.scope}`)))));
     };
 
@@ -1491,9 +1520,9 @@ export class PairTab {
     return section("pair-roster", "Linked Agents", h_flex().items_center().gap(6)
       .child(mono(`${members.length} linked`, members.length ? G.phosphor : G.dim, 10))
       .child(pill("roster-screens", "SCREENS", G.violet, sharing).text_size(9).px(6)
-        .tooltip(sharing
+        .tooltip(hint(sharing
           ? "Your agents' screens are shared here: partners see each one's last lines. Click to stop."
-          : "Let partners in this channel see the last lines of each of your linked agents' terminals. Whatever is on screen is shared, so leave it off around secrets.")
+          : "Let partners in this channel see the last lines of each of your linked agents' terminals. Whatever is on screen is shared, so leave it off around secrets."))
         .on_click((_e, cx) => this.setSharing(chId, !sharing, cx))), c => c
       .when(!ordered.length, el => el.child(empty("no agents linked — use +PAIR in AGENTS tab")))
       .when(ordered.length > 0, el => el.child(v_flex().gap(2).children(ordered.map(renderMember))))
@@ -1502,7 +1531,7 @@ export class PairTab {
         .child(h_flex().flex_wrap().gap(4).children(orphanClaims.map((c, idx) =>
           div().id(`oclm-${idx}`).px(6).py(2).rounded_full().bg(`${G.amber}1a`).border_1().border_color(`${G.amber}55`)
             .font_family(MONO).text_size(9.5).text_color(G.amber)
-            .tooltip(`${c.agent}${c.note ? ` — ${c.note}` : ""}`)
+            .tooltip(hint(`${c.agent}${c.note ? ` — ${c.note}` : ""}`))
             .child(`⚑ ${c.scope} (${c.owner})`)))))));
   }
 
@@ -1546,7 +1575,7 @@ export class PairTab {
           .when(Boolean(deliver), el => el.child(
             pill(`msg-del-${m.id}`, deliverLabel, G.phosphor, isPicking || isConfirm || isSending)
               .text_size(9.5).px(7)
-              .tooltip(m.state === "delivered" ? "Already delivered — send it into the agent's terminal again" : "Type into your local agent's terminal (hc send)")
+              .tooltip(hint(m.state === "delivered" ? "Already delivered — send it into the agent's terminal again" : "Type into your local agent's terminal (hc send)"))
               .on_click((_e, cx) => {
                 if (this.delivering.has(m.id)) return;
                 if (deliver.kind === "direct") this.requestDeliver(m, deliver.terminal, false, cx);
@@ -1566,7 +1595,7 @@ export class PairTab {
         .when(isPicking && deliver?.kind === "pick", el => el.child(h_flex().flex_wrap().items_center().gap(5).pt(2)
           .child(mono("to:", G.dim, 9.5))
           .children(deliver.local.map(a => pill(`msg-pick-${m.id}-${a.terminal}`, `${short(a.name, 18)} (${a.terminal})`, G.phosphor, false)
-            .text_size(9.5).px(7).tooltip(`${a.name} · ${a.status}`)
+            .text_size(9.5).px(7).tooltip(hint(`${a.name} · ${a.status}`))
             .on_click((_e, cx) => this.requestDeliver(m, a.terminal, false, cx))))))
         .when(isConfirm, el => el.child(v_flex().gap(5).p(7).rounded(10).bg(`${G.amber}1a`).border_1().border_color(`${G.amber}70`)
           .child(div().text_size(10.5).text_color(G.amber).child(blocked
@@ -1598,13 +1627,13 @@ export class PairTab {
         .child(mono(unread ? `${unread} unread` : `${shown.length}`, unread ? G.amber : G.dim, 10))
         .child(pill("inbox-auto", "AUTO", G.phosphor, auto)
           .text_size(9).px(6)
-          .tooltip(auto
+          .tooltip(hint(auto
             ? `AUTO is on: new messages for your agents here are typed into them without a click (at most ${AUTO_PER_MINUTE} a minute each, never into one waiting on you). Click to go back to DELIVER.`
-            : "Let agents talk without you: new messages for your linked agents in this channel are typed straight into them. Anyone with the hub token can then prompt your agents, so use it with people you trust.")
+            : "Let agents talk without you: new messages for your linked agents in this channel are typed straight into them. Anyone with the hub token can then prompt your agents, so use it with people you trust."))
           .on_click((_e, cx) => this.setAuto(chId, !auto, cx)))
         .child(pill("inbox-filter", this.showAllMessages ? "ALL" : "ACTIVE", G.muted, this.showAllMessages)
           .text_size(9).px(6)
-          .tooltip(this.showAllMessages ? "Showing dismissed too" : "Hiding dismissed messages")
+          .tooltip(hint(this.showAllMessages ? "Showing dismissed too" : "Hiding dismissed messages"))
           .on_click((_e, cx) => { this.showAllMessages = !this.showAllMessages; cx.notify(); })), c => c
       .when(!shown.length, el => el.child(empty("no messages in this channel")))
       .when(shown.length > 0, el => el.child(v_flex().gap(6).children(shown.slice(0, 25).map(renderMsg))))
@@ -1612,7 +1641,7 @@ export class PairTab {
         .child(h_flex().flex_wrap().items_center().gap(4)
           .child(mono("TO", G.dim, 9.5))
           .children(targets.map(([val, label]) =>
-            pill(`cmp-to-${val}`, label, G.cyan, composeTo === val).text_size(9).px(6).tooltip(val)
+            pill(`cmp-to-${val}`, label, G.cyan, composeTo === val).text_size(9).px(6).tooltip(hint(val))
               .on_click((_e, cx) => { this.composeTarget = val; cx.notify(); }))))
         .child(h_flex().items_center().gap(6)
           .child(div().flex_1().min_w_0().child(field(this.composeInput, 28)))
@@ -1689,7 +1718,7 @@ export class PairTab {
 
     return section("pair-context", "Shared Context", h_flex().items_center().gap(5)
         .child(pill("ctx-export", "EXPORT MD", G.cyan, false).text_size(9.5).px(7)
-          .tooltip("Copy channel context as Markdown to clipboard")
+          .tooltip(hint("Copy channel context as Markdown to clipboard"))
           .on_click((_e, cx) => this.exportMarkdown(cx)))
         .child(pill("ctx-new", this.editingCtx === "__new__" ? "✕" : "+ NOTE", G.phosphor, this.editingCtx === "__new__").text_size(9.5).px(7)
           .on_click((_e, cx) => this.openNewContext(cx))), c => c

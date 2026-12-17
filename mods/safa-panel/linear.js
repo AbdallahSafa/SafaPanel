@@ -6,7 +6,7 @@ import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { spaces, checking } from "herdr";
 import { openUrl } from "./host.js";
 import { readSecret, writeSecret, deleteSecret } from "./secrets.js";
-import { G, MONO, section, mono, pill, empty } from "./ui.js";
+import { G, MONO, section, mono, pill, empty, hint } from "./ui.js";
 
 const SERVICE = "linear-api-key";
 // The first workspace keeps the keychain account the single-key version used.
@@ -217,7 +217,7 @@ export class LinearTab {
           .hover(s => s.bg(G.glassHi)).on_click((_e, cx) => this.use(w.account, cx))
           .child(div().flex_1().truncate().text_size(12).text_color(w.account === account ? G.phosphor : G.ink).child(w.name ?? "not connected"))
           .when(w.account === account, el => el.child(mono("✓", G.phosphor))))
-        .child(pill(`ws-rm-${w.account}`, "✕", G.red, false).tooltip("Remove this workspace's key from the keychain")
+        .child(pill(`ws-rm-${w.account}`, "✕", G.red, false).tooltip(hint("Remove this workspace's key from the keychain"))
           .on_click((_e, cx) => this.forget(w.account, cx))))))
       .child(h_flex().child(pill("ws-add", this.adding ? "CANCEL" : "ADD A WORKSPACE", G.cyan, false)
         .on_click((_e, cx) => { this.adding = !this.adding; this.keyError = null; cx.notify(); }))));
@@ -238,7 +238,7 @@ export class LinearTab {
           .when(t.id === match?.team.id, el => el.child(mono("✓", G.phosphor)))))
         .when(!teams.length, el => el.child(empty("no team matches the filter"))))
       .when(Boolean(match?.picked), el => el.child(h_flex()
-        .child(pill("team-auto", "MATCH AUTOMATICALLY", G.muted, false).tooltip("Forget the pick: match by space name or branch")
+        .child(pill("team-auto", "MATCH AUTOMATICALLY", G.muted, false).tooltip(hint("Forget the pick: match by space name or branch"))
           .on_click((_e, cx) => this.pick(null, cx))))));
   }
 
@@ -275,7 +275,7 @@ export class LinearTab {
     return [
       h_flex().flex_wrap().items_center().gap(6)
         .child(pill("lin-team", team ? `${team.key} · ${team.name} ▾` : "PICK A TEAM ▾", G.cyan, Boolean(team))
-          .tooltip(team ? `${match.why}. Click to change.` : "No team matched this space")
+          .tooltip(hint(team ? `${match.why}. Click to change.` : "No team matched this space"))
           .on_click((_e, cx) => { this.choosing = !this.choosing; cx.notify(); }))
         .child(pill("lin-mine", this.mine ? "MINE" : "EVERYONE", G.phosphor, this.mine)
           .on_click((_e, cx) => { this.mine = !this.mine; localStorage.setItem("linear.mine", this.mine ? "1" : "0"); this.load(cx); })),
@@ -298,7 +298,7 @@ export class LinearTab {
     return v_flex().gap(10)
       .when(connected, el => el
         .child(h_flex().items_center().gap(6)
-          .child(pill("lin-ws", `${name ?? "not connected"} ▾`, G.violet, this.switching).tooltip("Switch or add a Linear workspace")
+          .child(pill("lin-ws", `${name ?? "not connected"} ▾`, G.violet, this.switching).tooltip(hint("Switch or add a Linear workspace"))
             .on_click((_e, cx) => { this.switching = !this.switching; this.adding = false; cx.notify(); }))
           .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(10).text_color(G.dim).child(`// ${space.name}${space.branch ? ` @ ${space.branch}` : ""}`))
           .child(pill("lin-refresh", this.busy ? "…" : "↻", G.muted, false).on_click((_e, cx) => this.load(cx))))

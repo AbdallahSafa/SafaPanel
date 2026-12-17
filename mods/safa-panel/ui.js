@@ -27,6 +27,28 @@ export const G = {
 
 export const card = () => v_flex().p(12).gap(8).rounded(16).border_1().border_color(G.line).bg(G.glass);
 
+// Hover labels are drawn by the window on one line each, as wide as the text:
+// a sentence would run out of the panel and across the terminals. hint() breaks
+// it into lines that fit the panel's width (main.js keeps that current).
+let tipChars = 40;
+export const setTipWidth = (width) => { tipChars = Math.max(22, Math.min(56, Math.floor((width - 90) / 8.6))); };
+export const hint = (text) => String(text ?? "").split("\n").flatMap(line => {
+  const out = [];
+  let row = "";
+  for (let word of line.split(" ")) {
+    // A path or command longer than a row is cut where the row ends.
+    while (word.length > tipChars) {
+      if (row) { out.push(row); row = ""; }
+      out.push(word.slice(0, tipChars));
+      word = word.slice(tipChars);
+    }
+    if (row && row.length + 1 + word.length > tipChars) { out.push(row); row = word; }
+    else row = row ? `${row} ${word}` : word;
+  }
+  out.push(row);
+  return out;
+}).join("\n");
+
 // Which sections are folded away, by id: kept across restarts.
 let folds = {};
 try { folds = JSON.parse(localStorage.getItem("folds")) ?? {}; } catch { folds = {}; }
@@ -46,7 +68,7 @@ export const heading = (text, right, fold) => {
     .font_family(MONO).text_size(10.5).text_color(G.phosphor)
     .child(h_flex().id(`fold-${fold ?? text}`).flex_1().min_w_0().items_center().gap(6)
       .when(Boolean(fold), el => el.cursor_pointer().hover(s => s.text_color(G.ink))
-        .tooltip(shut ? "Show this section" : "Hide this section")
+        .tooltip(hint(shut ? "Show this section" : "Hide this section"))
         .on_click((_e, cx) => { setFolded(fold, !shut); cx.notify(); }))
       .child(div().child(fold && !shut ? "▾" : "▸"))
       .child(div().flex_1().truncate().child(text.toUpperCase())))

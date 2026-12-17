@@ -2,7 +2,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { window, spaces, nextCommand } from "herdr";
-import { G, MONO } from "./ui.js";
+import { G, MONO, setTipWidth } from "./ui.js";
 import { AgentsTab } from "./agents.js";
 import { PairTab } from "./pair.js";
 import { LinearTab } from "./linear.js";
@@ -29,7 +29,7 @@ export default class SafaPanel extends View {
       agents: new AgentsTab((cx) => pair.syncPresence(cx, true)),
       pair,
       linear: new LinearTab(),
-      usage: new UsageTab(),
+      usage: new UsageTab(pair),
       skills: new SkillsTab(),
       mcp: new McpTab(),
     };
@@ -43,6 +43,8 @@ export default class SafaPanel extends View {
       // PAIR keeps presence and message polling going whenever its own tick didn't run,
       // including while the window is hidden on the PAIR tab.
       if (this.tab !== "pair" || !visible) this.tabs.pair.backgroundTick(cx, false);
+      // USAGE shares this machine's summary (when switched on) whatever tab is up.
+      this.tabs.usage.meshTick(cx, visible && this.tab === "usage");
     });
     // "safa-panel:usage" in keys.json (or `herdr-app do safa-panel.usage`) shows that tab.
     cx.spawn(async (cx) => {
@@ -92,6 +94,6 @@ export default class SafaPanel extends View {
         .child(div().text_color(G.phosphor).frames(["█", " "], 600)))
       .child(h_flex().mx(12).p(3).gap(2).rounded_full().border_1().border_color(G.line).bg(G.glass).children(TABS.map(tab)))
       .child(div().id("body").flex_1().min_h(0).p(12).overflow_y_scrollbar().child(this.tabs[this.tab].render(this.width)))
-      .on_size_change((size, cx) => { if (size.width !== this.width) { this.width = size.width; cx.notify(); } });
+      .on_size_change((size, cx) => { if (size.width !== this.width) { this.width = size.width; setTipWidth(size.width); cx.notify(); } });
   }
 }
