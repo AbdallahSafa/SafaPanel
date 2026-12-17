@@ -2,19 +2,15 @@
 // where the CLI has its own reversible setting for it. Nothing is deleted.
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, checking, home, notify, readTextFile, writeTextFile } from "herdr";
+import { checking, home, notify, readTextFile, writeTextFile } from "herdr";
+import { hostJson, cli } from "./host.js";
 import { G, MONO, card, heading, mono, pill, empty } from "./ui.js";
 
-// Each SKILL.md one level under the given folders (globs allowed): its path,
-// then its front matter. IFS is a newline so only globs split a folder.
-const FRONT = `IFS='\n'; for d in "$@"; do for f in $d/*/SKILL.md; do [ -f "$f" ] || continue; echo "@@ $f"; awk 'NR==1&&/^---/{f=1;next} f&&/^---/{exit} f' "$f"; done; done`;
-
+// Each SKILL.md one level under the given folders (a trailing /* means every
+// folder inside), read by host.mjs: its path, then its front matter.
 async function skillFiles(dirs) {
-  const r = await exec("sh", ["-c", FRONT, "scan", ...dirs]);
-  return r.stdout.split(/^@@ /m).slice(1).map(chunk => {
-    const [path, ...lines] = chunk.split("\n");
-    return { path, name: field(lines, "name") || path.split("/").at(-2), about: field(lines, "description") };
-  });
+  const found = await hostJson("skills", dirs);
+  return found.map(({ path, front }) => ({ path, name: field(front, "name") || path.split("/").at(-2), about: field(front, "description") }));
 }
 
 // One front-matter value; folded ones (`>-`, `|`) go on in indented lines.
@@ -34,7 +30,7 @@ function field(lines, key) {
 // fails, rather than clobbering, if the file changed since it was read.
 async function editJson(path, change) {
   const text = await readTextFile(path);
-  const data = text ? JSON.parse(text) : {};
+  const data = text ? JSON.parse(text.replace(/^\uFEFF/, "")) : {};
   change(data);
   await writeTextFile(path, JSON.stringify(data, null, 2) + (text && !text.endsWith("\n") ? "" : "\n"), text);
 }
@@ -57,9 +53,9 @@ const SYNCED = "Synced from your claude.ai account: turn it off there.";
 
 async function claude() {
   const h = home();
-  const settings = JSON.parse(await readTextFile(`${h}/.claude/settings.json`) ?? "{}");
+  const settings = JSON.parse((await readTextFile(`${h}/.claude/settings.json`) ?? "{}").replace(/^\uFEFF/, ""));
   const off = settings.skillOverrides ?? {};
-  const listed = await exec("claude", ["plugin", "list", "--json"]).then(r => JSON.parse(r.stdout), () => []);
+  const listed = await cli("claude", ["plugin", "list", "--json"]).then(r => JSON.parse(r.stdout)).catch(() => []);
   const plugins = await Promise.all(listed.map(async p => ({ ...p, skills: await skillFiles([`${p.installPath}/skills`]) })));
   const [mine, synced] = await Promise.all([skillFiles([`${h}/.claude/skills`]), skillFiles([`${h}/.claude/skills/synced/*`])]);
   return [
@@ -80,16 +76,8 @@ async function claude() {
 
 // Codex has no CLI command for skills; its app-server is the official way
 // (the Codex app uses it). One request over a pipe: start, ask, wait, stop.
-const CODEX = `c=/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex; [ -x "$c" ] || c=codex
-d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; mkfifo "$d/in"
-"$c" app-server < "$d/in" > "$d/out" 2>/dev/null & exec 3> "$d/in"
-printf '%s\\n' '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"safa-panel","version":"1"}}}' '{"jsonrpc":"2.0","method":"initialized"}' "$1" >&3
-i=0; until grep -q '^{"id":1,' "$d/out" || [ $i -ge 150 ]; do sleep 0.1; i=$((i+1)); done
-exec 3>&-; wait; grep '^{"id":1,' "$d/out"`;
-
 async function codexRpc(method, params) {
-  const r = await exec("sh", ["-c", CODEX, "codex", JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })], { cwd: home() });
-  const reply = JSON.parse(r.stdout || "null");
+  const reply = await hostJson("codex-rpc", [JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })]).catch(() => null);
   if (!reply?.result) throw new Error(reply?.error?.message ?? "Codex didn't answer (is the Codex app installed?)");
   return reply.result;
 }
@@ -150,7 +138,7 @@ async function grokSkill(name, on) {
 }
 
 async function grok() {
-  const all = JSON.parse((await exec("grok", ["inspect", "--json"], { cwd: home() })).stdout).skills
+  const all = JSON.parse((await cli("grok", ["inspect", "--json"], { cwd: home() })).stdout).skills
     .map(s => ({ path: s.source.path, name: s.name, about: s.description, on: !s.disabled, type: s.source.type, plugin: s.source.plugin_name, vendor: s.vendor }));
   const plugins = [...new Set(all.filter(s => s.type === "plugin" && !s.vendor).map(s => s.plugin))];
   return [

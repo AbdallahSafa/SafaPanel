@@ -1,19 +1,19 @@
 // What the MCP tab does with a desktop app beyond listing it: a thumbnail of
 // its window, and one-click actions sent through the app's own MCP server.
-import { exec, appHome } from "herdr";
+import { appHome } from "herdr";
+import { host } from "./host.js";
 import { basename } from "./ui.js";
-
-const mod = () => `${appHome()}/mods/safa-panel`;
 
 // Beside the mod, not in it: Herdr redraws an image saved under mods/, and
 // install.sh's sync leaves this folder alone.
 export const SHOTS = "mods/safa-panel-shots";
 
 // A fresh picture of each app's main window: key -> {state, w, h, title},
-// state "ok" (saved as <key>.jpg), "denied" or "none" (no window). See shots.sh.
+// state "ok" (saved as <key>.jpg), "denied" or "none" (no window). See shots.sh;
+// only macOS can take them, so elsewhere there are none.
 export async function shots(apps) {
   if (!apps.length) return new Map();
-  const r = await exec("sh", [`${mod()}/shots.sh`, `${appHome()}/${SHOTS}`, ...apps.map(a => `${a.key}=${a.pids.join(",")}`)]);
+  const r = await host("shots", [`${appHome()}/${SHOTS}`, ...apps.map(a => `${a.key}=${a.pids.join(",")}`)]);
   return new Map(r.stdout.split("\n").filter(Boolean).map(l => {
     const [key, state, w, h, title] = l.split("\t");
     return [key, { state, w: Number(w), h: Number(h), title: title ?? "" }];
@@ -24,7 +24,7 @@ export async function shots(apps) {
 // text each one answered. Throws what the server said when a call fails.
 async function call(server, calls, wait = 30) {
   const reqs = calls.map(([name, args], i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params: { name, arguments: args } }));
-  const r = await exec("sh", [`${mod()}/mcp-call.sh`, String(wait), String(reqs.length), ...reqs, server.command, ...server.args], { cwd: "/", timeout: (wait + 30) * 1000 });
+  const r = await host("mcp-call", [String(wait), String(reqs.length), ...reqs, server.command, ...server.args], { timeout: (wait + 30) * 1000 });
   const replies = r.stdout.split("\n").filter(Boolean).flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } });
   return calls.map((_c, i) => {
     const reply = replies.find(x => x.id === i + 1);

@@ -2,13 +2,14 @@
 // here, plus the plan limits a CLI reports. The most used CLI comes first.
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { exec, checking, home, readTextFile } from "herdr";
+import { checking, home, readTextFile } from "herdr";
+import { host, hostJson, cli } from "./host.js";
 import { G, MONO, card, heading, mono, pill, meter, spark, tokens, empty } from "./ui.js";
 
 const DAYS = 14;
 // Quotas cost agy a round trip to its server: ask at most this often unless asked.
 const QUOTA_EVERY = 10 * 60e3;
-// Where claude-limits.sh, a Claude Code status line, saves the limits it is told.
+// Where claude-limits.mjs, a Claude Code status line, saves the limits it is told.
 const CLAUDE_LIMITS = ".cache/safa-panel/claude-limits.json";
 
 // Every CLI the tab knows, in the order they show when usage is level. One is
@@ -19,71 +20,9 @@ const PROVIDERS = [
   { id: "codex", title: "Codex", color: G.pink, logs: ".codex/sessions" },
   { id: "grok", title: "Grok", color: G.cyan, logs: ".grok/sessions" },
 ];
-const DETECT = PROVIDERS.map(p => `{ command -v ${p.id} >/dev/null 2>&1 || [ -d "$HOME/${p.logs}" ]; } && echo ${p.id}`).join("\n") + "\ntrue";
 
-// Claude Code appends one line per content block to ~/.claude/projects/**/*.jsonl,
-// each repeating its message's usage, so a message counts once however many
-// lines it spans (the lines are consecutive). stats-cache.json counts every
-// line and buckets by UTC day, so it isn't used. Hours are local.
-const CLAUDE_JQ = `reduce (inputs | fromjson? | select(.type == "assistant" and .message.usage and .message.model != "<synthetic>")) as $r
-  ({last: $last, h: {}};
-    ($r.message.id + ":" + $r.requestId) as $k
-    | if $k == .last then . else
-        .last = $k
-        | ($r.timestamp | sub("\\\\.[0-9]+"; "") | fromdate | strflocaltime("%Y-%m-%dT%H")) as $hr
-        | $r.message.usage as $u
-        | .h[$hr][$r.message.model] |= ((. // [0, 0, 0, 0, 0]) as $a
-          | [$a[0] + $u.input_tokens, $a[1] + $u.output_tokens, $a[2] + ($u.cache_read_input_tokens // 0), $a[3] + ($u.cache_creation_input_tokens // 0), $a[4] + 1])
-      end)
-| {f: $f, size: $size, last, h}`;
-const CLAUDE_LIST = `find "$HOME/.claude/projects" -name '*.jsonl' -mtime -${DAYS + 1} -exec wc -c {} +`;
-// Transcripts only grow, so each refresh reads just the bytes added since the
-// last one. Args: the jq program, then "offset size last-message path" per file.
-// A file that doesn't end in a newline is mid-write and waits for the next refresh.
-// The first read of a file goes through head alone: tail -c +1 is far slower.
-const CLAUDE_READ = `prog=$1; shift
-while [ $# -gt 0 ]; do
-  off=$1 size=$2 last=$3 f=$4; shift 4
-  tail -c +"$size" "$f" | head -c 1 | grep -q '^$' || continue
-  if [ "$off" -eq 0 ]; then head -c "$size" "$f"; else tail -c +$((off + 1)) "$f" | head -c $((size - off)); fi |
-    LC_ALL=C grep -F '"usage"' |
-    jq -n -R -c --arg f "$f" --arg last "$last" --argjson size "$size" "$prog"
-done`;
-
-// Grok keeps per-turn totals in usage.json. A resumed or forked session repeats
-// the turns it inherited, so a turn is keyed by when it ended and its size.
-// costUsdTicks is 1e10 to the dollar (Grok's docs, "The grok usage Subcommand").
-const GROK = `find "$HOME/.grok/sessions" -name usage.json -mtime -${DAYS + 1} -exec jq -c '.turns[]? | {
-  k: (.endedAt + (.totalTokens | tostring)),
-  h: (.endedAt[0:19] + "Z" | fromdate | strflocaltime("%Y-%m-%dT%H")),
-  m: (.modelUsage | map_values([.inputTokens - .cachedReadTokens, .outputTokens, .cachedReadTokens, .cacheCreationTokens, .modelCalls, .costUsdTicks / 1e10]))}' {} +`;
-// Antigravity logs every model step with its tokens in each conversation's transcript.
-const AGY = `find "$HOME/.gemini/antigravity-cli/brain" -path '*/.system_generated/logs/transcript.jsonl' -mtime -${DAYS + 1} -exec jq -n -R -c '
-  reduce (inputs | fromjson? | select(.input_tokens != null)) as $r ({h: {}, c: {}};
-    ($r.created_at | sub("\\\\.[0-9]+"; "") | fromdate | strflocaltime("%Y-%m-%dT%H")) as $hr
-    | .c[$hr[0:10]][input_filename] = 1
-    | .h[$hr][$r.model // "unknown"] |= ((. // [0, 0, 0, 0]) as $a
-      | [$a[0] + $r.input_tokens, $a[1] + $r.output_tokens, $a[2] + ($r.cache_read_tokens // 0), $a[3] + 1]))
-  | .c |= map_values(keys)' {} +`;
-// Codex logs a token_count after each model call: that call's tokens, the
-// session's running total (a repeat of the last total is the same call again)
-// and the plan's limits. The model is in the turn_context before it.
-const CODEX_JQ = `reduce (inputs | fromjson? | select(.type == "turn_context" or (.type == "event_msg" and .payload.type == "token_count"))) as $r
-  ({m: "unknown", t: -1, h: {}, q: null};
-    if $r.type == "turn_context" then .m = ($r.payload.model // .m) else
-      (if $r.payload.rate_limits.primary then .q = {at: $r.timestamp, limits: $r.payload.rate_limits} else . end)
-      | $r.payload.info as $i
-      | if $i == null or $i.total_token_usage.total_tokens == .t then . else
-          .t = $i.total_token_usage.total_tokens
-          | ($r.timestamp | sub("\\\\.[0-9]+"; "") | fromdate | strflocaltime("%Y-%m-%dT%H")) as $hr
-          | $i.last_token_usage as $u | .m as $m
-          | .h[$hr][$m] |= ((. // [0, 0, 0, 0, 0]) as $a
-            | [$a[0] + $u.input_tokens - ($u.cached_input_tokens // 0), $a[1] + $u.output_tokens, $a[2] + ($u.cached_input_tokens // 0), $a[3] + ($u.cache_write_input_tokens // 0), $a[4] + 1])
-        end
-    end)
-| {f: $f, h, q}`;
-const CODEX_READ = `find "$HOME/.codex/sessions" -name '*.jsonl' -mtime -${DAYS + 1} -exec sh -c 'prog=$1; shift
-for f; do LC_ALL=C grep -e token_count -e turn_context "$f" | jq -n -R -c --arg f "$f" "$prog"; done' sh "$1" {} +`;
+// Each CLI's logs are read by host.mjs (claude-usage, grok-usage, agy-usage,
+// codex-usage): usage by local hour and model, as rows like the one below.
 
 // A usage row: fresh input, output, cache read, cache write, model calls, dollars.
 const ROW = () => [0, 0, 0, 0, 0, 0];
@@ -151,10 +90,6 @@ function until(iso) {
 
 export class UsageTab {
   constructor() {
-    // Claude transcripts read so far: path -> {size, last}, plus what they added up to.
-    this.files = {};
-    this.hours = {};
-    this.sessions = {};
   }
 
   load(cx, force) {
@@ -163,7 +98,7 @@ export class UsageTab {
       this.busy = true;
       cx.notify();
       // If the look itself fails, read them all: each says what it couldn't find.
-      const found = await exec("sh", ["-c", DETECT]).then(r => r.stdout.split("\n").filter(Boolean), () => PROVIDERS.map(p => p.id));
+      const found = await hostJson("detect", PROVIDERS.map(p => `${p.id}=${p.logs}`)).catch(() => PROVIDERS.map(p => p.id));
       const has = (id) => found.includes(id);
       const quota = has("agy") && (force || !this.quotaAt || Date.now() - this.quotaAt > QUOTA_EVERY);
       [this.claude, this.agy, this.codex, this.grok, this.claudeQuota, this.grokPlan, this.agyQuota] = await Promise.all([
@@ -182,38 +117,22 @@ export class UsageTab {
   async readClaude() {
     try {
       // `claude auth status` is local; keep only the plan name, never the account.
-      this.plan ??= JSON.parse((await exec("claude", ["auth", "status", "--json"])).stdout).subscriptionType ?? "";
+      this.plan ??= JSON.parse((await cli("claude", ["auth", "status", "--json"])).stdout).subscriptionType ?? "";
     } catch (e) {
       this.plan = "";
     }
     try {
-      const listed = (await exec("sh", ["-c", CLAUDE_LIST])).stdout.split("\n")
-        .map(l => l.match(/^\s*(\d+) (\/.*)$/)).filter(Boolean).map(m => ({ size: Number(m[1]), path: m[2] }));
-      // A transcript that shrank was rewritten: count everything again.
-      if (listed.some(f => f.size < (this.files[f.path]?.size ?? 0))) [this.files, this.hours, this.sessions] = [{}, {}, {}];
-      const args = listed.filter(f => f.size > (this.files[f.path]?.size ?? 0))
-        .flatMap(f => [String(this.files[f.path]?.size ?? 0), String(f.size), this.files[f.path]?.last ?? "", f.path]);
-      if (args.length) {
-        const r = await exec("sh", ["-c", CLAUDE_READ, "sh", CLAUDE_JQ, ...args], { timeout: 120000 });
-        if (!r.stdout && r.stderr) throw new Error(r.stderr);
-        for (const line of r.stdout.split("\n").filter(Boolean)) {
-          const { f, size, last, h } = JSON.parse(line);
-          this.files[f] = { size, last };
-          for (const [hour, byModel] of Object.entries(h)) {
-            for (const [model, [i, o, cr, cw, n]] of Object.entries(byModel)) put(this.hours, hour, model, [i, o, cr, cw, n, 0]);
-            if (!f.includes("/subagents/")) (this.sessions[hour.slice(0, 10)] ??= new Set()).add(f);
-          }
-        }
-      }
-      return summarize(this.hours, this.sessions);
+      // host.mjs remembers what each transcript added up to, and reads only what was added since.
+      const { hours, sessions } = await hostJson("claude-usage", [], { timeout: 120000 });
+      return summarize(hours, Object.fromEntries(Object.entries(sessions).map(([day, files]) => [day, new Set(files)])));
     } catch (e) {
-      return { error: "couldn't read ~/.claude/projects (needs jq)" };
+      return { error: "couldn't read ~/.claude/projects (needs Node.js)" };
     }
   }
 
   async readGrok() {
     try {
-      const r = await exec("sh", ["-c", GROK]);
+      const r = await host("grok-usage");
       const hours = {}, seen = new Set();
       for (const line of r.stdout.split("\n").filter(Boolean)) {
         const { k, h, m } = JSON.parse(line);
@@ -223,13 +142,13 @@ export class UsageTab {
       }
       return summarize(hours);
     } catch (e) {
-      return { error: "couldn't read ~/.grok/sessions (needs jq)" };
+      return { error: "couldn't read ~/.grok/sessions (needs Node.js)" };
     }
   }
 
   async readAgy() {
     try {
-      const r = await exec("sh", ["-c", AGY]);
+      const r = await host("agy-usage");
       const hours = {}, active = {};
       for (const line of r.stdout.split("\n").filter(Boolean)) {
         const { h, c } = JSON.parse(line);
@@ -239,14 +158,14 @@ export class UsageTab {
       }
       return summarize(hours, active);
     } catch (e) {
-      return { error: "couldn't read Antigravity's transcripts (needs jq)" };
+      return { error: "couldn't read Antigravity's transcripts (needs Node.js)" };
     }
   }
 
   // Usage, and with it the limits of the newest reply that carried them.
   async readCodex() {
     try {
-      const r = await exec("sh", ["-c", CODEX_READ, "sh", CODEX_JQ], { timeout: 120000 });
+      const r = await host("codex-usage", [], { timeout: 120000 });
       if (!r.stdout && r.stderr) throw new Error(r.stderr);
       const hours = {}, active = {};
       let newest = null;
@@ -264,14 +183,14 @@ export class UsageTab {
         : { note: "No reading yet. Codex reports its limits with each reply." };
       return summarize(hours, active);
     } catch (e) {
-      return { error: "couldn't read ~/.codex/sessions (needs jq)" };
+      return { error: "couldn't read ~/.codex/sessions (needs Node.js)" };
     }
   }
 
   // The last limits a Claude Code session reported.
   async readClaudeQuota() {
     const text = await readTextFile(`${home()}/${CLAUDE_LIMITS}`).catch(() => null);
-    if (!text) return { note: "No reading yet. Run ./install.sh --claude-limits once, then send a message in any Claude Code session." };
+    if (!text) return { note: "No reading yet. Run the installer with --claude-limits once, then send a message in any Claude Code session." };
     try {
       const { at, rate_limits } = JSON.parse(text);
       return reading(at * 1000, [["5h", rate_limits.five_hour], ["weekly", rate_limits.seven_day]].filter(([, b]) => b).map(([w, b]) => [w, b.used_percentage, b.resets_at]));
@@ -284,7 +203,7 @@ export class UsageTab {
   // otherwise it says where to look, and that is what the card shows.
   async readGrokPlan() {
     try {
-      const r = await exec("grok", ["usage"]);
+      const r = await cli("grok", ["usage"]);
       return r.code === 0 ? { text: r.stdout.trim() } : { note: r.stderr.replace(/^Error:\s*/, "").replaceAll("`", "").trim() };
     } catch (e) {
       return { note: "grok isn't installed here" };
@@ -293,7 +212,7 @@ export class UsageTab {
 
   async readAgyQuota() {
     try {
-      const r = await exec("agy", ["usage", "--json"], { timeout: 20000 });
+      const r = await cli("agy", ["usage", "--json"], { timeout: 20000 });
       const groups = JSON.parse(r.stdout).command?.data?.groups;
       if (!groups) return { note: r.stderr.trim() || "agy usage reported no quota" };
       return { groups: groups.map(g => ({ name: g.name, buckets: g.buckets.map(b => ({ window: b.window, used: 1 - b.remaining_fraction, reset: b.reset_time })) })) };

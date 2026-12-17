@@ -1,15 +1,16 @@
 // Linear issues for the team that goes with the shown space. A Linear API key
 // opens one workspace, so each workspace has its own key, kept in the macOS
-// keychain and never in a file.
+// keychain (on Windows and Linux, which have none, in secrets.js's file).
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { exec, spaces, checking } from "herdr";
+import { spaces, checking } from "herdr";
+import { openUrl } from "./host.js";
+import { readSecret, writeSecret, deleteSecret } from "./secrets.js";
 import { G, MONO, card, heading, mono, pill, empty } from "./ui.js";
 
 const SERVICE = "linear-api-key";
 // The first workspace keeps the keychain account the single-key version used.
 const FIRST = "safa-panel";
-const keychain = (account) => ["-a", account, "-s", SERVICE];
 const API = "https://api.linear.app/graphql";
 const STATES = [["started", "In progress"], ["unstarted", "Todo"], ["triage", "Triage"], ["backlog", "Backlog"]];
 // Linear's priority: 1 urgent … 4 low, 0 none (sorted last).
@@ -82,10 +83,14 @@ export class LinearTab {
       this.busy = true;
       cx.notify();
       if (ws.key === undefined) {
-        // Exit 44: no such item. Anything else is the keychain refusing.
-        const r = await exec("security", ["find-generic-password", ...keychain(account), "-w"]).catch((e) => ({ code: -1, stderr: String(e) }));
-        ws.key = r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
-        if (r.code !== 0 && r.code !== 44) ws.error = { text: `Keychain: ${r.stderr.trim() || `exit ${r.code}`}` };
+        try {
+          const saved = await readSecret(SERVICE, account);
+          ws.key = saved.value;
+          this.inFile = saved.inFile;
+        } catch (e) {
+          ws.key = null;
+          ws.error = { text: String(e.message ?? e) };
+        }
       }
       if (ws.key && !ws.teams) await this.query(ws, TEAMS, {}, (d) => this.opened(account, ws, d));
       const team = this.match(ws)?.team;
@@ -136,8 +141,8 @@ export class LinearTab {
       if (!ws.teams) { this.keyError = ws.error.text; cx.notify(); return; }
       const account = this.workspaces.find(w => w.slug === slug)?.account
         ?? (!shown.key || shown.error?.auth ? here : `${FIRST}:${slug}`);
-      const r = await exec("security", ["add-generic-password", "-U", ...keychain(account), "-w", key]).catch((e) => ({ code: 1, stderr: String(e) }));
-      if (r.code !== 0) { this.keyError = `Keychain: ${r.stderr.trim()}`; cx.notify(); return; }
+      try { this.inFile = (await writeSecret(SERVICE, account, key)).inFile; }
+      catch (e) { this.keyError = String(e.message ?? e); cx.notify(); return; }
       this.workspaces = [...this.workspaces.filter(w => w.account !== account), { account, name: ws.org, slug }];
       store("linear.workspaces", this.workspaces);
       this.sessions[account] = ws;
@@ -157,7 +162,7 @@ export class LinearTab {
 
   forget(account, cx) {
     cx.spawn(async (cx) => {
-      await exec("security", ["delete-generic-password", ...keychain(account)]).catch(() => null);
+      await deleteSecret(SERVICE, account).catch(() => null);
       const rest = this.workspaces.filter(w => w.account !== account);
       this.workspaces = rest.length ? rest : [{ account: FIRST }];
       store("linear.workspaces", this.workspaces);
@@ -202,7 +207,7 @@ export class LinearTab {
       .child(Input.new(this.input).h(34).px(10).rounded(10).border_1().border_color(G.lineHi).bg(G.track).font_family(MONO).text_size(11.5).text_color(G.ink))
       .child(h_flex().gap(6)
         .child(pill("lin-save", "SAVE KEY", G.phosphor, true).on_click((_e, cx) => this.saveKey(cx)))
-        .child(pill("lin-open", "CREATE A KEY ↗", G.cyan, false).on_click(() => { exec("open", ["https://linear.app/settings/account/security"]); })))
+        .child(pill("lin-open", "CREATE A KEY ↗", G.cyan, false).on_click(() => { openUrl("https://linear.app/settings/account/security"); })))
       .when(Boolean(error), el => el.child(mono(error, G.red)));
   }
 
@@ -244,7 +249,7 @@ export class LinearTab {
   issue(i) {
     const [glyph, color] = PRIORITY[i.priority] ?? PRIORITY[0];
     return h_flex().id(`iss-${i.identifier}`).items_center().gap(8).px(8).py(5).rounded(10).cursor_pointer()
-      .hover(s => s.bg(G.glassHi)).on_click(() => { exec("open", [i.url]); })
+      .hover(s => s.bg(G.glassHi)).on_click(() => { openUrl(i.url); })
       .child(div().w(22).flex_none().text_center().font_family(MONO).text_size(10).text_color(color).child(glyph))
       .child(div().w(62).flex_none().font_family(MONO).text_size(10.5).text_color(G.cyan).child(i.identifier))
       .child(div().flex_1().min_w_0().truncate().text_size(12).text_color(G.ink).child(i.title))
@@ -265,7 +270,7 @@ export class LinearTab {
   // What the shown workspace has to say: a key form, a problem, or its issues.
   body(ws, space) {
     if (ws.key === undefined) return [empty("reading keychain…")];
-    if (!ws.key) return [this.keyForm("Connect Linear", "Paste a personal API key (Settings › Security & access). It is stored in your macOS keychain.", this.keyError)];
+    if (!ws.key) return [this.keyForm("Connect Linear", `Paste a personal API key (Settings › Security & access). It is stored in ${this.inFile ? "~/.config/safa-panel/secrets.json (this machine has no macOS keychain)" : "your macOS keychain"}.`, this.keyError)];
     if (ws.error?.auth) return [this.keyForm("Linear key rejected", "Paste a new personal API key to replace it.", this.keyError ?? ws.error.text)];
     if (!ws.teams) return [ws.error ? mono(ws.error.text, G.red) : empty("loading teams…")];
     if (!ws.teams.length) return [mono("This Linear workspace has no teams your key can see.", G.red)];

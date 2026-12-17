@@ -65,4 +65,5 @@ export const tokens = (n) => {
 
 export const empty = (text) => div().py(18).text_center().font_family(MONO).text_size(11).text_color(G.dim).child(text);
 
-export const basename = (path) => (path ?? "").replace(/\/+$/, "").split("/").pop() || "~";
+// Windows paths come with either slash.
+export const basename = (path) => (path ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "~";

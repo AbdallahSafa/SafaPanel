@@ -1408,7 +1408,8 @@ describe("install.sh --mesh-mcp idempotency and file safety", () => {
         HERDR_APP_HOME: path.join(tmpDir, "herdr-app"),
         SAFA_BIN_DIR: path.join(tmpDir, "bin"),
         TMPDIR: tmpDir,
-        PATH: `${fakeBin}:/usr/bin:/bin`,
+        // install.sh hands over to install.mjs, so node has to be found too.
+        PATH: `${fakeBin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
       },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],

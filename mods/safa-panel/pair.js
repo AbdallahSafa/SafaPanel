@@ -32,7 +32,7 @@ const keychain = (args) => exec("security", args)
 async function readMeshConfig() {
   const raw = await readTextFile(configPath()).catch(() => null);
   let cfg = {};
-  if (raw) { try { cfg = JSON.parse(raw) ?? {}; } catch { cfg = {}; } }
+  if (raw) { try { cfg = JSON.parse(raw.replace(/^\uFEFF/, "")) ?? {}; } catch { cfg = {}; } }
   return { raw, cfg: typeof cfg === "object" && !Array.isArray(cfg) ? cfg : {} };
 }
 

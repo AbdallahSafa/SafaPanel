@@ -13,17 +13,37 @@ terminal feel: translucent cards, mono type, phosphor green, amber and cyan.
 
 ## Install
 
+Needs [Node.js](https://nodejs.org) 22 or newer: the installer, the mesh and
+the panel's own readers (`mods/safa-panel/host.mjs`) all run on it. It works
+the same on macOS, Windows and Linux.
+
 ```sh
-./install.sh                      # copy the mod, layout, and safa-hub / safa-mcp shims
-./install.sh --mesh               # also install the safa-mesh skill and register the MCP server
+node install.mjs                  # copy the mod, layout, and safa-hub / safa-mcp shims
+node install.mjs --mesh           # also install the safa-mesh skill and register the MCP server
 herdr-app do layout.switch --name safa-glass
 ```
+
+`./install.sh` does the same on macOS and Linux.
+
+### On Windows
+
+Run the same commands from PowerShell, in the cloned folder. What differs:
+
+- `safa-hub` and `safa-mcp` are installed as `.cmd` files in
+  `%USERPROFILE%\.local\bin`; the installer says so if that folder isn't on
+  your `PATH`.
+- There is no macOS Keychain, so the mesh token is kept in
+  `~/.config/safa-mesh/config.json` and Linear keys in
+  `~/.config/safa-panel/secrets.json`, as plain text in your user folder.
+- The MCP tab lists servers, who is using them, and the save / play buttons,
+  but has no window thumbnails and can't bring an app to the front. A desktop
+  app shows there only while it is open.
 
 Your own layout is untouched. To go back: `herdr-app do layout.switch --name main`
 (or `ctrl-shift-l` to cycle layouts).
 
 The mod is copied, not linked, because Herdr doesn't hot-reload a symlinked
-mod. While you work on it, `./install.sh --watch` copies each saved change
+mod. While you work on it, `node install.mjs --watch` copies each saved change
 across, and the panel reloads in place.
 
 Show or hide the panel from the command palette: **Safa Panel: show or hide**.
@@ -41,7 +61,7 @@ Show or hide the panel from the command palette: **Safa Panel: show or hide**.
   each CLI keeps on this machine, plus the plan limits a CLI reports itself.
   Only the CLIs found here get a card, and the most used one comes first.
   Claude Code reports its 5-hour and weekly limits only to a status line:
-  `./install.sh --claude-limits` adds one (`claude-limits.sh`) to
+  `node install.mjs --claude-limits` adds one (`claude-limits.mjs`) to
   `~/.claude/settings.json`, unless you already have a status line.
 - **SKILLS**: the skills each agent CLI has installed.
 - **MCP**: the MCP servers Claude Code, the Claude app, Codex, Grok and
@@ -88,7 +108,7 @@ unexpected prompts into running terminals.
 
 1. **Host (one person, or an always-on Tailscale box):**
    ```sh
-   ./install.sh --mesh
+   node install.mjs --mesh
    safa-hub --init --host "$(tailscale ip -4)" --port 7474
    safa-hub --host "$(tailscale ip -4)" --port 7474
    ```
@@ -113,13 +133,15 @@ unexpected prompts into running terminals.
 4. **Run tests:**
    ```sh
    node --disable-warning=ExperimentalWarning --test mesh/hub/hub.test.mjs mesh/mcp/mcp.test.mjs mesh/e2e.test.mjs
+   node --disable-warning=ExperimentalWarning --import ./dev/register.mjs --test dev/pair.test.mjs dev/host.test.mjs
    ```
 
 ## Linear key
 
 Paste a personal API key (Linear: Settings › Security & access) into the
 LINEAR tab. It is stored in the macOS keychain (service `linear-api-key`,
-account `safa-panel`), never in a file, and only sent to Linear. To remove it:
+account `safa-panel`), never in a file, and only sent to Linear (on Windows and
+Linux: in `~/.config/safa-panel/secrets.json`). To remove it from the keychain:
 
 ```sh
 security delete-generic-password -a safa-panel -s linear-api-key

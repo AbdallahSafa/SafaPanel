@@ -47,6 +47,7 @@ function defaultExec(cmd, args, opts = {}) {
       encoding: "utf8",
       timeout: opts.timeout ?? EXEC_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
       ...opts,
     });
     return { ok: true, stdout: stdout ?? "", stderr: "" };
@@ -66,12 +67,14 @@ export function findHcBinary(env = process.env) {
   if (env.HC_BIN && env.HC_BIN.trim()) {
     return env.HC_BIN.trim();
   }
-  const home = env.HOME || os.homedir();
-  const candidates = [
-    path.join(home, ".local", "bin", "hc"),
-    "/opt/homebrew/bin/hc",
-    "/usr/local/bin/hc",
-  ];
+  const home = process.platform === "win32" ? os.homedir() : env.HOME || os.homedir();
+  const candidates = process.platform === "win32"
+    ? [path.join(home, ".local", "bin", "hc.exe")]
+    : [
+        path.join(home, ".local", "bin", "hc"),
+        "/opt/homebrew/bin/hc",
+        "/usr/local/bin/hc",
+      ];
   for (const candidate of candidates) {
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
@@ -110,7 +113,8 @@ export function loadConfig(options = {}) {
   const env = options.env ?? process.env;
   const exec = options.exec ?? defaultExec;
   const platform = options.platform ?? process.platform;
-  const home = env.HOME || os.homedir();
+  // On Windows the panel and the hub use the profile folder, whatever HOME a shell set.
+  const home = platform === "win32" ? os.homedir() : env.HOME || os.homedir();
 
   const configPath =
     env.SAFA_MESH_CONFIG && env.SAFA_MESH_CONFIG.trim()
@@ -119,7 +123,8 @@ export function loadConfig(options = {}) {
 
   let fileCfg = {};
   try {
-    const raw = fs.readFileSync(configPath, "utf8");
+    // Windows editors may add a byte-order mark, which JSON.parse refuses.
+    const raw = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       fileCfg = parsed;
@@ -158,13 +163,52 @@ export function loadConfig(options = {}) {
 }
 
 /**
- * Walk parent PIDs starting from `startPid` using `ps -o ppid= -p <pid>`.
+ * Every process's parent on Windows, which has no `ps`: one PowerShell listing
+ * of "pid ppid" lines (PowerShell is slow to start, so not one call per hop).
+ */
+function windowsParents({ exec = defaultExec } = {}) {
+  const res = exec(
+    "powershell",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }',
+    ],
+    { timeout: 15000 }
+  );
+  const parents = new Map();
+  if (!res.ok) return parents;
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const m = /^(\d+) (\d+)$/.exec(line.trim());
+    if (m) parents.set(Number(m[1]), Number(m[2]));
+  }
+  return parents;
+}
+
+/**
+ * Walk parent PIDs starting from `startPid` using `ps -o ppid= -p <pid>`
+ * (on Windows, a PowerShell process listing).
  * Returns an ordered array of ancestor PIDs (closest first).
  */
-export function walkParentPids(startPid = process.pid, { exec = defaultExec } = {}) {
+export function walkParentPids(
+  startPid = process.pid,
+  { exec = defaultExec, platform = process.platform } = {}
+) {
   const ancestors = [];
   const seen = new Set();
   let cur = Number(startPid);
+
+  if (platform === "win32") {
+    const parents = windowsParents({ exec });
+    for (let i = 0; i < MAX_PPID_HOPS; i++) {
+      if (!Number.isInteger(cur) || cur <= 4 || seen.has(cur)) break;
+      seen.add(cur);
+      ancestors.push(cur);
+      cur = parents.get(cur);
+    }
+    return ancestors;
+  }
 
   for (let i = 0; i < MAX_PPID_HOPS; i++) {
     if (!Number.isInteger(cur) || cur <= 1 || seen.has(cur)) break;

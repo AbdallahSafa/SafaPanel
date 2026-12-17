@@ -548,7 +548,8 @@ export function getDefaultDbPath() {
 
 export function readConfigFile(configPath = getDefaultConfigPath()) {
   try {
-    const raw = fs.readFileSync(configPath, 'utf8');
+    // Windows editors may add a byte-order mark, which JSON.parse refuses.
+    const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {

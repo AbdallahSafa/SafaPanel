@@ -5,10 +5,12 @@
 import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { exec, appHome, checking, home, notify, readTextFile, run, settings, terminals } from "herdr";
+import { hostJson, cli, openUrl } from "./host.js";
 import { G, card, heading, mono, pill, empty, basename } from "./ui.js";
 import { ACTIONS, SHOTS, shots } from "./mcp-apps.js";
 
-const json = async (path) => JSON.parse(await readTextFile(path) ?? "{}");
+// Windows editors may save a file with a byte-order mark, which JSON.parse refuses.
+const json = async (path) => JSON.parse((await readTextFile(path) ?? "{}").replace(/^\uFEFF/, ""));
 
 // A `{name: {command, args} | {url}}` table, as most CLIs write it. Only what
 // is shown is kept: a server's env can hold keys.
@@ -20,7 +22,7 @@ const entries = (servers, where) => Object.entries(servers ?? {}).map(([name, s]
 // each project; an enabled plugin brings its own in .mcp.json.
 async function claude() {
   const cfg = await json(`${home()}/.claude.json`);
-  const listed = await exec("claude", ["plugin", "list", "--json"]).then(r => JSON.parse(r.stdout), () => []);
+  const listed = await cli("claude", ["plugin", "list", "--json"]).then(r => JSON.parse(r.stdout)).catch(() => []);
   const plugins = await Promise.all(listed.filter(p => p.enabled).map(async p => {
     const m = await json(`${p.installPath}/.mcp.json`).catch(() => ({}));
     return entries(m.mcpServers ?? m, `plugin ${p.id.split("@")[0]}`);
@@ -32,19 +34,27 @@ async function claude() {
   ];
 }
 
-const claudeApp = async () => entries((await json(`${home()}/Library/Application Support/Claude/claude_desktop_config.json`)).mcpServers);
+// The Claude desktop app keeps its config where each system keeps app data.
+async function claudeApp() {
+  // The Microsoft Store build keeps its own copy of Roaming.
+  for (const dir of ["Library/Application Support", "AppData/Local/Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming", "AppData/Roaming", ".config"]) {
+    const text = await readTextFile(`${home()}/${dir}/Claude/claude_desktop_config.json`).catch(() => null);
+    if (text) return entries(JSON.parse(text.replace(/^\uFEFF/, "")).mcpServers);
+  }
+  return [];
+}
 
 const CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
 
 async function codex() {
   const list = (c) => exec(c, ["mcp", "list", "--json"], { cwd: home() });
-  return JSON.parse((await list(CODEX).catch(() => list("codex"))).stdout)
+  return JSON.parse((await list(CODEX).catch(() => cli("codex", ["mcp", "list", "--json"], { cwd: home() }))).stdout)
     .map(s => ({ name: s.name, command: s.transport.command, args: s.transport.args ?? [], url: s.transport.url, on: s.enabled }));
 }
 
 // Grok names a server's program but not its arguments, and also loads Claude Code's servers.
 async function grok() {
-  const all = JSON.parse((await exec("grok", ["inspect", "--json"], { cwd: home() })).stdout).mcpServers ?? [];
+  const all = JSON.parse((await cli("grok", ["inspect", "--json"], { cwd: home() })).stdout).mcpServers ?? [];
   return all.map(s => ({
     name: s.name, command: s.transport === "stdio" ? s.target : undefined, args: [], url: s.transport === "stdio" ? undefined : s.target,
     on: (s.compatibilityStatus ?? "enabled") === "enabled", where: s.vendor ? "borrowed from Claude Code" : undefined,
@@ -74,18 +84,26 @@ function merge(found) {
   return [...servers.values()];
 }
 
-const LAUNCHERS = new Set(["npx", "npm", "pnpm", "bunx", "bun", "deno", "node", "uvx", "uv", "python", "python3", "docker", "sh", "bash"]);
+// "npx" for npx, /usr/bin/npx and C:\...\npx.cmd alike.
+const program = (command) => basename(command).replace(/\.(exe|cmd|bat|com)$/i, "");
+
+const LAUNCHERS = new Set(["npx", "npm", "pnpm", "bunx", "bun", "deno", "node", "uvx", "uv", "python", "python3", "docker", "sh", "bash", "cmd", "powershell", "pwsh"]);
 const VERBS = new Set(["tool", "run", "exec", "x", "dlx", "uvx"]);
 
 // The text that picks the server's process out of `ps`: its program, or what
 // a launcher (npx, uvx, ...) was asked to run.
 function needle(s) {
   if (!s.command) return null;
-  if (!LAUNCHERS.has(basename(s.command))) return s.command;
-  return s.args.find(a => !a.startsWith("-") && !VERBS.has(a)) ?? null;
+  if (!LAUNCHERS.has(program(s.command))) return s.command;
+  // Windows configs often wrap a launcher in another: cmd /c npx -y <package>.
+  return s.args.find(a => !a.startsWith("-") && !/^\/[a-z]$/i.test(a) && !VERBS.has(a) && !LAUNCHERS.has(program(a))) ?? null;
 }
 
-const appName = (bundle) => basename(bundle).replace(/\.app$/, "");
+// The apps the last scan found, by id, and whether this is a Mac (the only
+// system where an app can be opened, raised and pictured from here).
+const APPS = new Map();
+let MAC = true;
+const appName = (id) => APPS.get(id)?.name ?? basename(id).replace(/\.app$/, "");
 
 // The desktop app a server works in: the bundle its program ships in, else an
 // installed app it is named after ("mcp-for-blender" and Blender.app).
@@ -93,40 +111,33 @@ function appOf(s, installed) {
   const inside = [s.command, ...s.args].map(a => /^(.*?\.app)\//.exec(a ?? "")?.[1]).find(Boolean);
   if (inside) return inside;
   const words = [s.name, ...s.args.filter(a => !a.startsWith("-")).map(basename)];
-  if (s.command && !LAUNCHERS.has(basename(s.command))) words.push(basename(s.command));
+  if (s.command && !LAUNCHERS.has(program(s.command))) words.push(program(s.command));
   const hay = norm(words.join(" "));
-  const named = installed.filter(a => norm(appName(a)).length >= 4 && hay.includes(norm(appName(a))));
+  // On Windows any program with a window is an app ("Code", "chrome"), so there the
+  // whole name has to match; an installed macOS app only has to be mentioned.
+  const whole = new Set(words.map(norm));
+  const named = installed.filter(a => norm(appName(a)).length >= 4 && (MAC ? hay.includes(norm(appName(a))) : whole.has(norm(appName(a)))));
   return named.sort((a, b) => b.length - a.length)[0] ?? null;
 }
 
-// Every process, the Herdr terminal each one runs in (only the id is taken
-// from its environment), the apps that are open, the apps installed, and each
-// Claude Code session's last MCP calls (calls.sh). $0 is the mod's folder.
-const SCAN = String.raw`ps -axo pid=,ppid=,command=
-echo @@
-ps eww -axo pid=,command= | sed -n 's/^ *\([0-9]*\) .* HC_TERMINAL_ID=\([^ ]*\).*/\1 \2/p'
-echo @@
-lsappinfo list | sed -n 's/.*bundle path="\(.*\.app\)".*/\1/p'
-echo @@
-ls -d /Applications/*.app "$HOME"/Applications/*.app 2>/dev/null
-echo @@
-sh "$0/calls.sh"`;
-
+// What host.mjs's scan found: every process, the Herdr terminal each one runs
+// in, the desktop apps ({id, name, open, named, pids}; on macOS an app's id is
+// its bundle) and each Claude Code session's last MCP calls.
 async function scan() {
-  const out = (await exec("sh", ["-c", SCAN, `${appHome()}/mods/safa-panel`])).stdout.split(/^@@\n/m).map(t => t.split("\n").filter(Boolean));
-  const [ps = [], env = [], open = [], installed = [], used = []] = out;
-  const procs = new Map();
-  for (const l of ps) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l);
-    if (m) procs.set(m[1], { pid: m[1], ppid: m[2], cmd: m[3] });
-  }
+  const found = await hostJson("scan", [], { timeout: 20000 });
+  const procs = new Map(found.procs.map(([pid, ppid, cmd]) => [pid, { pid, ppid, cmd }]));
   // "mcp__Roblox_Studio__save_place" (a plugin's: "mcp__plugin_<plugin>_<server>__<tool>").
   const calls = new Map();
-  for (const l of used) {
-    const [pid, at, name] = l.split("\t"), cut = name.lastIndexOf("__");
+  for (const [pid, at, name] of found.calls) {
+    const cut = name.lastIndexOf("__");
     calls.set(pid, [...calls.get(pid) ?? [], { server: norm(name.slice(5, cut)), tool: name.slice(cut + 2), at: Date.parse(at) }]);
   }
-  return { procs, terminal: new Map(env.map(l => l.split(" "))), open: new Set(open), installed, calls };
+  // Where a process's environment can't be read (Windows), a terminal is known by its own process.
+  const terminal = new Map([...terminals().filter(t => t.pid).map(t => [String(t.pid), t.address]), ...found.terminal]);
+  MAC = found.platform === "darwin";
+  APPS.clear();
+  for (const app of found.apps) APPS.set(app.id, app);
+  return { procs, terminal, open: new Set(found.apps.filter(a => a.open).map(a => a.id)), installed: found.apps.filter(a => a.named).map(a => a.id), calls };
 }
 
 // Who started a server: the Herdr terminal it runs in, else the app above it.
@@ -143,7 +154,8 @@ function user(p, live) {
 // One per running copy (a launcher and the program it started count once),
 // with the last call its CLI made to this server, when the CLI records that.
 function sessions(s, live) {
-  const n = needle(s);
+  // Command lines come with forward slashes; a Windows config has backslashes.
+  const n = needle(s)?.replace(/\\/g, "/");
   if (!n) return [];
   const hit = (p) => Boolean(p?.cmd.includes(n));
   return [...live.procs.values()].filter(p => hit(p) && !hit(live.procs.get(p.ppid))).map(p => {
@@ -221,9 +233,11 @@ export class McpTab {
 
   // What is running: quick, so on main.js's short timer.
   tick(cx) {
-    if (checking() || this.busy || !this.servers) return;
+    // A scan can take seconds on Windows (PowerShell): never two at once.
+    if (checking() || this.busy || this.looking || !this.servers) return;
+    this.looking = true;
     cx.spawn(async (cx) => {
-      await this.look(++this.ticks % 2 === 0);
+      try { await this.look(++this.ticks % 2 === 0); } finally { this.looking = false; }
       cx.notify();
     });
   }
@@ -235,7 +249,7 @@ export class McpTab {
     if (!pictures || !this.thumbs) return;
     const apps = [...new Set(this.rows.filter(r => r.open).map(r => r.app))].map(app => ({
       key: norm(appName(app)),
-      pids: [...live.procs.values()].filter(p => p.cmd.startsWith(`${app}/Contents/MacOS/`)).map(p => p.pid),
+      pids: APPS.get(app)?.pids ?? [],
     }));
     const taken = await shots(apps).catch(() => new Map());
     for (const [key, shot] of taken) if (shot.state === "ok") this.shot.set(key, { ...shot, at: Date.now() });
@@ -244,9 +258,10 @@ export class McpTab {
   }
 
   open(bundle, cx) {
+    if (!MAC) return;
     cx.spawn(async () => {
-      const r = await exec("open", ["-a", bundle]).catch(e => ({ code: 1, stderr: String(e.message ?? e) }));
-      if (r.code !== 0) notify({ title: `Couldn't open ${appName(bundle)}`, body: r.stderr.trim(), level: "error" });
+      const said = await hostJson("open", [bundle, "app"]).catch(e => ({ ok: false, why: String(e.message ?? e) }));
+      if (!said.ok) notify({ title: `Couldn't open ${appName(bundle)}`, body: said.why ?? "", level: "error" });
     });
   }
 
@@ -291,9 +306,9 @@ export class McpTab {
       .when(this.thumbs && this.denied, el => el.child(card().gap(6)
         .child(mono("Thumbnails need the Screen Recording permission: allow Herdr, restart it, then ↻.", G.amber, 10.5))
         .child(h_flex().child(pill("mcp-allow", "open settings", G.amber, true)
-          .on_click(() => { exec("open", [SCREEN_RECORDING]).catch(() => {}); })))))
+          .on_click(() => { openUrl(SCREEN_RECORDING); })))))
       .when(apps.length > 0, el => el.child(card().gap(4)
-        .child(heading("desktop apps", mono("click to open", G.dim, 10)))
+        .child(heading("desktop apps", MAC ? mono("click to open", G.dim, 10) : null))
         .children(apps.map(r => this.appRow(r, (width ?? 340) / (Number(settings().zoom) || 1) - 50)))))
       .when(rest.length > 0, el => el.child(card().gap(4)
         .child(heading("other servers", mono(String(rest.length), G.muted, 10.5)))
@@ -320,7 +335,7 @@ export class McpTab {
     const open = (_e, cx) => this.open(r.app, cx);
     return v_flex().gap(4).pt(4).border_t_1().border_color(G.track)
       .child(h_flex().id(`mcp-${r.key}`).gap(9).items_start().px(6).py(5).rounded(10).cursor_pointer().hover(s => s.bg(G.glassHi))
-        .tooltip(`${r.open ? `Bring ${name} to the front` : `Open ${name}`}\n\n${[r.command, ...r.args].join(" ")}\n${this.where(r)}`)
+        .tooltip(`${MAC ? `${r.open ? `Bring ${name} to the front` : `Open ${name}`}\n\n` : ""}${[r.command, ...r.args].join(" ")}\n${this.where(r)}`)
         .on_click(open)
         .child(div().pt(5).child(dot(color, drivers > 0 && r.open)))
         .child(v_flex().flex_1().min_w_0().gap(1)
