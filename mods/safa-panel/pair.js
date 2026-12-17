@@ -28,6 +28,8 @@ const SCREEN_LINES = 200;
 // PEEK shows this many of them in the panel; EXPAND shows them all in an overlay.
 const PEEK_LINES = 24;
 const SCREEN_EVERY = 10000;
+// How long a partner's new channel is offered with JOIN.
+const INVITE_FOR = 48 * 3600e3;
 
 function stored(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
@@ -807,6 +809,80 @@ export class PairTab {
     });
   }
 
+  // A channel for a piece of work (LINEAR's START): the one with this id if it
+  // is there (restored if archived), else a new one. Each note is pinned in its
+  // shared context unless a note with that key is already there, so nobody's
+  // edits are overwritten. Resolves to {id, created}; throws what the hub said.
+  async openWork({ id, title, description, notes = [], announce }, cx) {
+    if (!this.configured()) throw new Error("PAIR isn't connected to a hub.");
+    if (!SLUG_RE.test(id)) throw new Error(`"${id}" can't be a channel id.`);
+    const all = (await this.api("GET", "/api/channels?include_archived=1"))?.channels ?? [];
+    const had = all.find(c => c.id === id);
+    if (!had) await this.api("POST", "/api/channels", { id, title, description, created_by: this.user });
+    else if (had.archived) await this.api("PATCH", `/api/channels/${encodeURIComponent(id)}`, { archived: 0 });
+    const there = had ? ((await this.api("GET", `/api/channels/${encodeURIComponent(id)}/snapshot`))?.context ?? []).map(e => e.key) : [];
+    for (const n of notes) {
+      if (there.includes(n.key)) continue;
+      await this.api("PUT", `/api/channels/${encodeURIComponent(id)}/context/${encodeURIComponent(n.key)}`, {
+        title: n.title, content: n.content, tags: n.tags ?? [], pinned: true, updated_by: `${this.user} (human)`,
+      });
+    }
+    // One message, so partners get a toast and see the channel as unread.
+    if (!had && announce) {
+      await this.api("POST", `/api/channels/${encodeURIComponent(id)}/messages`, {
+        from_user: this.user, from_agent: "human", from_name: `${this.user} (human)`, to_target: "all", body: announce,
+      });
+    }
+    await this.fetchChannels();
+    this.selectChannel(id, cx);
+    return { id, created: !had };
+  }
+
+  // This machine's agents that aren't in a channel yet, for its "link" pills.
+  linkable(channelId) {
+    const live = terminals().filter(t => t.state === "live");
+    const byAddress = new Map(live.map(t => [t.address, t]));
+    return live.filter(t => isAgent(t) && !meshOf(t, byAddress).channels.includes(channelId))
+      .map(t => ({ terminal: t.address, name: t.name || clean(t.title) || t.program?.name || t.address, own: parseChannels(t.labels?.[MESH_LABEL]) }));
+  }
+
+  // Adds a channel to a terminal's own safa.mesh label, and optionally sets its role.
+  async linkTerminal(terminal, channelId, role) {
+    const t = terminals().find(x => x.address === terminal);
+    const channels = [...new Set([...parseChannels(t?.labels?.[MESH_LABEL]), channelId])];
+    const r = await hc(["label", terminal, `${MESH_LABEL}=${channels.join(",")}`]);
+    if (r.code !== 0) throw new Error(r.stderr?.trim() || `hc label exited ${r.code}`);
+    if (role) await hc(["label", terminal, `${ROLE_LABEL}=${role}`]).catch(() => null);
+  }
+
+  linkAgent(a, channelId, cx) {
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      try {
+        await this.linkTerminal(a.terminal, channelId);
+        this.setFlash(`Linked ${a.name} to #${channelId}`, cx);
+        this.syncPresence(cx, true);
+      } catch (e) {
+        this.error = `Couldn't link ${a.name}: ${this.redact(e.message)}`;
+        cx.notify();
+      }
+    });
+  }
+
+  // Channels a partner started in the last two days that none of this machine's
+  // agents is in, until joined or waved away.
+  invites() {
+    const seen = stored("mesh.invites", []);
+    return this.channels.filter(c => !c.archived && c.created_by && c.created_by !== this.user
+      && Date.now() - Number(c.created_at) < INVITE_FOR && !seen.includes(c.id) && !this.localAgentsInChannel(c.id).length);
+  }
+
+  settleInvite(id, join, cx) {
+    localStorage.setItem("mesh.invites", JSON.stringify([...new Set([...stored("mesh.invites", []), id])].slice(-200)));
+    if (join) this.selectChannel(id, cx);
+    cx.notify();
+  }
+
   toggleArchiveChannel(ch, cx) {
     if (checking() || !ch) return;
     const nextArchived = ch.archived ? 0 : 1;
@@ -1525,6 +1601,12 @@ export class PairTab {
           : "Let partners in this channel see the last lines of each of your linked agents' terminals. Whatever is on screen is shared, so leave it off around secrets."))
         .on_click((_e, cx) => this.setSharing(chId, !sharing, cx))), c => c
       .when(!ordered.length, el => el.child(empty("no agents linked — use +PAIR in AGENTS tab")))
+      // Nobody of yours is here yet: one click puts an agent in.
+      .when(!mine.length && this.linkable(chId).length > 0, el => el.child(h_flex().flex_wrap().items_center().gap(4)
+        .child(mono("link yours:", G.dim, 9.5))
+        .children(this.linkable(chId).slice(0, 8).map(a => pill(`link-${a.terminal}`, `+ ${short(a.name, 22)}`, G.phosphor, false).text_size(9.5).px(7)
+          .tooltip(hint(`Link ${a.name} (${a.terminal}) to #${chId}${a.own.length ? `, alongside #${a.own.join(", #")}` : ""}`))
+          .on_click((_e, cx) => this.linkAgent(a, chId, cx))))))
       .when(ordered.length > 0, el => el.child(v_flex().gap(2).children(ordered.map(renderMember))))
       .when(orphanClaims.length > 0, el => el.child(v_flex().gap(4).pt(4).border_t_1().border_color(G.line)
         .child(mono("ACTIVE CLAIMS", G.dim, 9.5))
@@ -1744,6 +1826,16 @@ export class PairTab {
       .when(Boolean(this.error), el => el.child(mono(this.error, G.red, 10.5)))
       .when(this.showSettings, el => el.child(this.renderSetupCard()))
       .child(this.renderChannelBar())
+      .children(this.invites().map(c => h_flex().id(`invite-${c.id}`).items_center().gap(8).px(10).py(7).rounded(12)
+        .border_1().border_color(`${G.amber}66`).bg(`${G.amber}14`)
+        .child(v_flex().flex_1().min_w_0()
+          .child(div().truncate().text_size(12).text_color(G.ink).child(c.title || c.id))
+          .child(mono(`@${c.created_by} started #${c.id}`, G.amber, 9.5).truncate()))
+        .child(pill(`invite-join-${c.id}`, "JOIN", G.amber, true).text_size(9.5).px(8).flex_none()
+          .tooltip(hint("Open this channel, then link one of your agents to it"))
+          .on_click((_e, cx) => this.settleInvite(c.id, true, cx)))
+        .child(pill(`invite-no-${c.id}`, "✕", G.muted, false).text_size(9.5).px(7).flex_none()
+          .on_click((_e, cx) => this.settleInvite(c.id, false, cx)))))
       .when(!this.selectedChannel, el => el.child(empty("no channels yet — click + NEW to create one")))
       // The cards below read this.snapshot, which is only drawn once it is the selected channel's.
       .when(Boolean(this.selectedChannel) && !this.currentSnapshot(), el => el.child(empty("loading channel…")))

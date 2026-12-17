@@ -3,8 +3,8 @@
 // keychain (on Windows and Linux, which have none, in secrets.js's file).
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { spaces, checking } from "herdr";
-import { openUrl } from "./host.js";
+import { spaces, terminals, checking, run } from "herdr";
+import { openUrl, hostJson } from "./host.js";
 import { readSecret, writeSecret, deleteSecret } from "./secrets.js";
 import { G, MONO, section, mono, pill, empty, hint } from "./ui.js";
 
@@ -20,8 +20,62 @@ const TEAMS = "query { organization { name urlKey } teams(first: 100) { nodes { 
 // Filters stay inline so the query text alone can be checked against the schema.
 const issuesQuery = (mine) => `query ($team: String!) { team(id: $team) {
   issues(first: 100, orderBy: updatedAt, filter: { state: { type: { in: ${JSON.stringify(STATES.map(([type]) => type))} } }${mine ? ", assignee: { isMe: { eq: true } }" : ""} }) {
-    nodes { identifier title url priority state { name type } assignee { displayName isMe } }
+    nodes { id identifier title url priority state { name type } assignee { displayName isMe } }
     pageInfo { hasNextPage } } } }`;
+
+// One issue in full, for a row opened in the panel.
+const ISSUE = `query ($id: String!) { issue(id: $id) {
+  identifier title url description priorityLabel branchName updatedAt
+  state { name } assignee { displayName } project { name } labels(first: 12) { nodes { name } }
+  comments(first: 5) { nodes { body createdAt user { displayName } } } } }`;
+// What a work channel's notes need of several issues at once.
+const DETAILS = `query ($ids: [ID!]) { issues(first: 50, filter: { id: { in: $ids } }) {
+  nodes { id identifier title url description priorityLabel state { name } assignee { displayName } } } }`;
+
+// The agent CLIs START can launch, when they are on this machine's PATH.
+const CLIS = [["claude", "Claude Code"], ["codex", "Codex"], ["agy", "Antigravity"], ["grok", "Grok"], ["gemini", "Gemini"], ["opencode", "opencode"], ["pi", "pi"]];
+const CLI_NAME = new Map(CLIS);
+// Lines of an opened issue's description shown before "… the rest in Linear".
+const BODY_LINES = 60;
+
+// One channel per set of issues, so starting the same set again finds it:
+// "eng-412", "eng-412-415-rob-7" (a team's key is written once per run).
+export function workChannelId(identifiers) {
+  const parts = [...new Set(identifiers.map(i => i.toLowerCase()))].sort((a, b) => a.localeCompare(b, "en", { numeric: true })).map(i => i.split("-"));
+  let id = "", team = null;
+  for (const [key, ...num] of parts) {
+    id += `${id ? "-" : ""}${key === team ? "" : `${key}-`}${num.join("-")}`;
+    team = key;
+  }
+  id = id.replace(/[^a-z0-9_-]+/g, "");
+  if (id.length <= 48) return id;
+  // Too many to spell out: the start, and a mark that tells this set from others.
+  let h = 0;
+  for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return `${id.slice(0, 40).replace(/-+$/, "")}-${h.toString(36).slice(0, 6)}`;
+}
+
+// An issue as a pinned note: partners and agents without a Linear key read it there.
+function note(i) {
+  const facts = [i.state?.name, i.priorityLabel, i.assignee?.displayName && `assignee ${i.assignee.displayName}`].filter(Boolean).join(" · ");
+  const body = (i.description ?? "").trim();
+  return [i.url, facts, "", body ? (body.length > 12000 ? `${body.slice(0, 12000)}\n… (cut: the rest is in Linear)` : body) : "(no description)"].filter(l => l !== undefined && l !== null).join("\n");
+}
+
+// The orchestrator's first message.
+function task(issues, channel) {
+  const list = issues.map(i => `- ${i.identifier} ${i.title} (${i.url})`).join("\n");
+  if (channel) {
+    return `You are the orchestrator for this work in Safa Mesh channel #${channel}.\n\nLinear issues:\n${list}\n\n`
+      + `Each issue's full text is pinned in the channel's shared context (mesh_context_list, then mesh_context_read with the issue id as key, e.g. "${issues[0].identifier.toLowerCase()}"). `
+      + "Read them, then plan: split the work into tasks, write the plan to shared context (mesh_context_write), see who is linked (mesh_roster), hand tasks out with mesh_send, and have each agent mesh_claim what it works on. "
+      + "Other people's agents may join this channel: check mesh_inbox and the roster as you go. Linear is read-only here: don't change the issues. Start by summarising the issues and your proposed split.";
+  }
+  const full = issues.map(i => `## ${i.identifier} ${i.title}\n${i.url}\n\n${(i.description ?? "").trim().slice(0, 4000) || "(no description)"}`).join("\n\n");
+  return `You are the orchestrator for these Linear issues. Read them, propose how to split the work, then start on it. Linear is read-only here: don't change the issues.\n\n${full}`;
+}
+
+const when = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString(undefined, { month: "short", day: "numeric" }); };
 
 const norm = (s) => (s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 
@@ -45,7 +99,17 @@ function failure(status, body) {
 const session = (key) => ({ key, org: null, teams: null, issues: {}, error: null });
 
 export class LinearTab {
-  constructor() {
+  // `pair`: the PAIR tab, whose hub connection START's channel is made through.
+  constructor(pair) {
+    this.pair = pair;
+    // Picked issues by identifier (each with its workspace's account), the row
+    // opened in the panel, and what Linear said about each opened one.
+    this.selected = new Map();
+    this.expanded = null;
+    this.details = {};
+    // Agent CLIs on PATH (null: not looked yet), and the one START uses.
+    this.clis = null;
+    this.agent = localStorage.getItem("linear.agent") || "";
     // {account, name, slug}: the keychain account, and the workspace it opened last time.
     this.workspaces = stored("linear.workspaces", [{ account: FIRST }]);
     this.sessions = {};
@@ -78,6 +142,14 @@ export class LinearTab {
   load(cx) {
     if (checking()) return;
     const account = this.account(), ws = this.session(account);
+    if (!this.clis) {
+      this.clis = [];
+      cx.spawn(async (cx) => {
+        // A logs folder that can't exist: only what is on PATH counts here.
+        this.clis = await hostJson("detect", CLIS.map(([id]) => `${id}=.safa-panel/none`)).catch(() => []);
+        cx.notify();
+      });
+    }
     cx.spawn(async (cx) => {
       this.busy = true;
       cx.notify();
@@ -242,20 +314,200 @@ export class LinearTab {
           .on_click((_e, cx) => this.pick(null, cx))))));
   }
 
-  issue(i) {
+  // Opens a row in the panel, and asks Linear for the rest of it once.
+  toggleOpen(i, ws, cx) {
+    this.expanded = this.expanded === i.identifier ? null : i.identifier;
+    cx.notify();
+    if (!this.expanded || this.details[i.identifier]?.issue || checking()) return;
+    this.details[i.identifier] = { loading: true };
+    cx.spawn(async (cx) => {
+      const scratch = { key: ws.key, error: null };
+      let issue = null;
+      await this.query(scratch, ISSUE, { id: i.identifier }, (d) => { issue = d.issue; });
+      this.details[i.identifier] = issue ? { issue } : { error: scratch.error?.text ?? "Linear has no such issue." };
+      cx.notify();
+    });
+  }
+
+  toggleSelect(i, cx) {
+    if (!this.selected.delete(i.identifier)) this.selected.set(i.identifier, { ...i, account: this.account() });
+    this.startError = null;
+    cx.notify();
+  }
+
+  issue(i, ws) {
     const [glyph, color] = PRIORITY[i.priority] ?? PRIORITY[0];
-    return h_flex().id(`iss-${i.identifier}`).items_center().gap(8).px(8).py(5).rounded(10).cursor_pointer()
-      .hover(s => s.bg(G.glassHi)).on_click(() => { openUrl(i.url); })
-      .child(div().w(22).flex_none().text_center().font_family(MONO).text_size(10).text_color(color).child(glyph))
-      .child(div().w(62).flex_none().font_family(MONO).text_size(10.5).text_color(G.cyan).child(i.identifier))
-      .child(div().flex_1().min_w_0().truncate().text_size(12).text_color(G.ink).child(i.title))
-      .when(!this.mine, el => el.child(div().flex_none().max_w(80).truncate().text_size(10.5).text_color(i.assignee?.isMe ? G.phosphor : G.dim).child(i.assignee?.displayName ?? "—")));
+    const picked = this.selected.has(i.identifier), open = this.expanded === i.identifier;
+    return v_flex().rounded(10).when(picked, el => el.bg(`${G.cyan}14`)).when(open, el => el.border_1().border_color(G.line))
+      .child(h_flex().items_center().gap(6).px(6).py(5)
+        .child(div().id(`iss-sel-${i.identifier}`).w(14).h(14).flex_none().rounded(4).border_1().border_color(picked ? G.cyan : G.lineHi).bg(picked ? `${G.cyan}40` : G.track)
+          .cursor_pointer().text_center().font_family(MONO).text_size(9).text_color(G.cyan).child(picked ? "✓" : " ")
+          .tooltip(hint("Pick issues to start a channel or an agent on them"))
+          .on_click((_e, cx) => this.toggleSelect(i, cx)))
+        // Click opens it here; with Cmd (Ctrl on Windows and Linux) or Shift it is picked instead.
+        .child(h_flex().id(`iss-${i.identifier}`).flex_1().min_w_0().items_center().gap(8).rounded(8).cursor_pointer()
+          .hover(s => s.bg(G.glassHi))
+          .on_click((e, cx) => {
+            const m = e?.modifiers;
+            if (m?.platform || m?.control || m?.shift) this.toggleSelect(i, cx); else this.toggleOpen(i, ws, cx);
+          })
+          .child(div().w(18).flex_none().text_center().font_family(MONO).text_size(10).text_color(color).child(glyph))
+          .child(div().w(62).flex_none().font_family(MONO).text_size(10.5).text_color(G.cyan).child(i.identifier))
+          .child(div().flex_1().min_w_0().truncate().text_size(12).text_color(G.ink).child(i.title))
+          .when(!this.mine, el => el.child(div().flex_none().max_w(80).truncate().text_size(10.5).text_color(i.assignee?.isMe ? G.phosphor : G.dim).child(i.assignee?.displayName ?? "—"))))
+        .child(div().id(`iss-open-${i.identifier}`).flex_none().px(5).rounded(6).cursor_pointer().font_family(MONO).text_size(11).text_color(G.muted)
+          .hover(s => s.text_color(G.ink)).tooltip(hint("Open in Linear")).child("↗")
+          .on_click(() => { openUrl(i.url); })))
+      .when(open, el => el.child(this.detail(i)));
+  }
+
+  // An opened issue: who and what, its description, and the latest comments.
+  detail(i) {
+    const d = this.details[i.identifier];
+    if (!d || d.loading) return div().px(10).pb(8).child(mono("loading…", G.dim, 10));
+    if (d.error) return div().px(10).pb(8).child(mono(d.error, G.red, 10));
+    const x = d.issue;
+    const facts = [x.state?.name, x.priorityLabel && x.priorityLabel !== "No priority" && x.priorityLabel, x.assignee?.displayName, x.project?.name, x.updatedAt && `updated ${when(x.updatedAt)}`].filter(Boolean);
+    const lines = (x.description ?? "").replace(/\r\n?/g, "\n").trim().split("\n");
+    const comments = [...(x.comments?.nodes ?? [])].sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    return v_flex().gap(6).px(10).pb(9)
+      .child(div().text_size(12.5).text_color(G.ink).child(x.title))
+      .child(mono(facts.join(" · "), G.muted, 9.5))
+      .when((x.labels?.nodes ?? []).length > 0, el => el.child(h_flex().flex_wrap().gap(4)
+        .children(x.labels.nodes.map(l => div().px(6).py(1).rounded_full().border_1().border_color(G.line).font_family(MONO).text_size(9).text_color(G.muted).child(l.name)))))
+      .when(Boolean(x.branchName), el => el.child(mono(`⎇ ${x.branchName}`, G.cyan, 9.5)))
+      .child(v_flex().p(8).rounded(8).bg(G.base).border_1().border_color(G.line)
+        .children(x.description?.trim()
+          ? lines.slice(0, BODY_LINES).map(l => div().text_size(11.5).text_color(G.muted).child(l || " "))
+          : [mono("no description", G.dim, 10)])
+        .when(lines.length > BODY_LINES, el => el.child(mono(`… ${lines.length - BODY_LINES} more lines in Linear`, G.dim, 9.5).pt(4))))
+      .when(comments.length > 0, el => el.child(v_flex().gap(5)
+        .child(mono(`latest comments`, G.dim, 9.5))
+        .children(comments.map(c => v_flex().gap(1).pl(8).border_l_1().border_color(G.line)
+          .child(mono(`${c.user?.displayName ?? "integration"} · ${when(c.createdAt)}`, G.violet, 9.5))
+          .child(div().text_size(11).text_color(G.muted).child(c.body.length > 600 ? `${c.body.slice(0, 599)}…` : c.body))))))
+      .child(h_flex().gap(6)
+        .child(pill(`iss-pick-${i.identifier}`, this.selected.has(i.identifier) ? "✓ PICKED" : "PICK", G.cyan, this.selected.has(i.identifier)).text_size(9.5).px(8)
+          .on_click((_e, cx) => this.toggleSelect(i, cx)))
+        .child(pill(`iss-web-${i.identifier}`, "OPEN IN LINEAR ↗", G.muted, false).text_size(9.5).px(8)
+          .on_click(() => { openUrl(i.url); })));
+  }
+
+  // --- Starting work on picked issues ---
+
+  // The CLI START launches: the saved default while it is still installed.
+  defaultAgent() { return this.clis?.includes(this.agent) ? this.agent : this.clis?.[0] ?? null; }
+
+  setDefaultAgent(id, cx) {
+    this.agent = id;
+    localStorage.setItem("linear.agent", id);
+    cx.notify();
+  }
+
+  // The picked issues with their descriptions, in identifier order.
+  async picked() {
+    const list = [...this.selected.values()].sort((a, b) => a.identifier.localeCompare(b.identifier, "en", { numeric: true }));
+    for (const account of new Set(list.map(i => i.account))) {
+      const scratch = { key: this.session(account).key, error: null };
+      await this.query(scratch, DETAILS, { ids: list.filter(i => i.account === account).map(i => i.id) }, (d) => {
+        for (const n of d.issues.nodes) Object.assign(list.find(i => i.identifier === n.identifier) ?? {}, n);
+      });
+      if (scratch.error) throw new Error(scratch.error.text);
+    }
+    return list;
+  }
+
+  // A channel for the picked issues (the same set finds the same channel), each
+  // issue pinned in its shared context; with `cli`, an orchestrator on them too.
+  // Without a hub the agent still starts, with the issues in its first message.
+  start(cli, cx) {
+    if (checking() || this.starting || !this.selected.size) return;
+    this.starting = cli ?? "channel";
+    this.startError = null;
+    this.pickingAgent = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const issues = await this.picked();
+        const ids = issues.map(i => i.identifier);
+        const meshed = this.pair?.configured?.();
+        let channel = null;
+        if (meshed) {
+          const first = issues[0];
+          channel = (await this.pair.openWork({
+            id: workChannelId(ids),
+            title: issues.length === 1 ? `${first.identifier} ${first.title}`.slice(0, 120) : `${ids.slice(0, 3).join(", ")}${ids.length > 3 ? ` +${ids.length - 3}` : ""}`,
+            description: issues.map(i => `${i.identifier} ${i.title}`).join(" · ").slice(0, 400),
+            notes: issues.map(i => ({ key: i.identifier.toLowerCase(), title: `${i.identifier} ${i.title}`.slice(0, 160), tags: ["linear"], content: note(i) })),
+            announce: `Started from Linear: ${issues.map(i => `${i.identifier} ${i.title}`).join("; ").slice(0, 600)}. The issues are pinned in this channel's shared context — JOIN in PAIR and link an agent to work on them.`,
+          }, cx)).id;
+        } else if (!cli) throw new Error("Connect the PAIR tab to a hub first: a channel lives there.");
+        if (cli) await this.launch(cli, issues, channel, cx);
+        this.selected.clear();
+        if (channel) run("safa-panel.pair");
+      } catch (e) {
+        this.startError = String(e.message ?? e);
+      }
+      this.starting = null;
+      cx.notify();
+    });
+  }
+
+  // A new tab running `cli` in this space's folder with the work as its first
+  // message; once its terminal shows up it is linked to the channel as the orchestrator.
+  async launch(cli, issues, channel, cx) {
+    const space = this.space();
+    const before = new Set(terminals().map(t => t.address));
+    const ids = issues.map(i => i.identifier);
+    run("tab.new", { name: `orch ${ids.slice(0, 2).join(" ")}${ids.length > 2 ? "…" : ""}`, ...(space?.folder ? { folder: space.folder } : {}), argv: [cli], task: task(issues, channel) });
+    if (!channel) return;
+    for (let n = 0; n < 40; n++) {
+      await cx.sleep(250);
+      const t = terminals().find(x => !before.has(x.address) && x.state === "live");
+      if (!t) continue;
+      await this.pair.linkTerminal(t.address, channel, "orchestrator");
+      return;
+    }
+    throw new Error(`The agent started, but its terminal didn't show up to be linked: use +PAIR in AGENTS to put it in #${channel}.`);
+  }
+
+  // "3 picked", and what to do with them.
+  startBar() {
+    const n = this.selected.size, meshed = this.pair?.configured?.();
+    const cli = this.defaultAgent(), busy = Boolean(this.starting);
+    const id = workChannelId([...this.selected.keys()]);
+    const exists = meshed && (this.pair.channels ?? []).some(c => c.id === id);
+    return v_flex().gap(6).p(10).rounded(14).border_1().border_color(`${G.cyan}66`).bg(`${G.cyan}12`)
+      .child(h_flex().flex_wrap().items_center().gap(6)
+        .child(mono(`${n} picked`, G.cyan, 10.5))
+        .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(9.5).text_color(G.dim).child(meshed ? `#${id}${exists ? " (exists)" : ""}` : "no hub: agent only"))
+        .child(pill("lin-clear", "CLEAR", G.muted, false).text_size(9.5).px(8)
+          .on_click((_e, cx) => { this.selected.clear(); this.pickingAgent = false; this.startError = null; cx.notify(); })))
+      .child(h_flex().flex_wrap().items_center().gap(6)
+        .when(meshed, el => el.child(pill("lin-channel", this.starting === "channel" ? "…" : exists ? "OPEN CHANNEL" : "CHANNEL ONLY", G.cyan, false).text_size(9.5).px(8)
+          .tooltip(hint(exists ? `Open #${id} in PAIR` : `Create #${id} with these issues pinned in its shared context; partners get a JOIN button`))
+          .on_click((_e, cx) => this.start(null, cx))))
+        .when(Boolean(cli), el => el
+          .child(pill("lin-start", busy && this.starting !== "channel" ? "STARTING…" : `START WITH ${CLI_NAME.get(cli).toUpperCase()}`, G.phosphor, true).text_size(9.5).px(8)
+            .tooltip(hint(`${meshed ? `${exists ? "Open" : "Create"} #${id}, then start` : "Start"} ${CLI_NAME.get(cli)} in a new tab as the orchestrator for these issues`))
+            .on_click((_e, cx) => this.start(cli, cx)))
+          .child(pill("lin-agent", this.pickingAgent ? "▴" : "▾", G.phosphor, this.pickingAgent).text_size(9.5).px(7)
+            .tooltip(hint("Start with another agent, or change the default"))
+            .on_click((_e, cx) => { this.pickingAgent = !this.pickingAgent; cx.notify(); })))
+        .when(!cli, el => el.child(mono(this.clis ? "no agent CLI found on PATH" : "looking for agents…", G.dim, 9.5))))
+      .when(this.pickingAgent, el => el.child(v_flex().gap(2).children((this.clis ?? []).map(c => h_flex().items_center().gap(6)
+        .child(h_flex().id(`lin-with-${c}`).flex_1().min_w_0().px(8).py(4).rounded(8).cursor_pointer().hover(s => s.bg(G.glassHi))
+          .on_click((_e, cx) => this.start(c, cx))
+          .child(div().flex_1().truncate().text_size(12).text_color(G.ink).child(`Start with ${CLI_NAME.get(c)}`)))
+        .child(pill(`lin-default-${c}`, c === cli ? "★ DEFAULT" : "☆ MAKE DEFAULT", G.amber, c === cli).text_size(9).px(7)
+          .on_click((_e, cx) => this.setDefaultAgent(c, cx)))))))
+      .when(Boolean(this.startError), el => el.child(mono(this.startError, G.red, 10)));
   }
 
   // One state's issues under a heading that folds them away.
   group(type, title, list) {
     return section(`linear-${type}`, title, mono(String(list.length), G.muted, 10.5),
-      c => c.child(v_flex().children(list.map(i => this.issue(i)))));
+      c => c.child(v_flex().gap(1).children(list.map(i => this.issue(i, this.session())))));
   }
 
   // What the shown workspace has to say: a key form, a problem, or its issues.
@@ -280,6 +532,7 @@ export class LinearTab {
         .child(pill("lin-mine", this.mine ? "MINE" : "EVERYONE", G.phosphor, this.mine)
           .on_click((_e, cx) => { this.mine = !this.mine; localStorage.setItem("linear.mine", this.mine ? "1" : "0"); this.load(cx); })),
       ws.error && mono(ws.error.text, G.red),
+      this.selected.size > 0 && this.startBar(),
       (this.choosing || !team) && this.chooser(ws, space, match),
       team && !data && !ws.error && empty("loading issues…"),
       data && !all.length && empty(this.mine ? "nothing open assigned to you" : "no open issues"),

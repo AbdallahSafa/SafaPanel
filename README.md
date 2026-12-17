@@ -162,6 +162,24 @@ unexpected prompts into running terminals.
 Every section under a green `▾` heading folds when you click the heading, in
 every tab, and stays folded across restarts.
 
+## Working from Linear issues
+
+- **Click an issue** to open it in the panel (description, labels, branch,
+  latest comments); **↗** opens it in Linear.
+- **Pick issues** with the box on each row, or Cmd-click (Ctrl-click on Windows
+  and Linux) / Shift-click. A bar appears with:
+  - **CHANNEL ONLY**: a PAIR channel named after the issues (`eng-412-415`),
+    each issue pinned in its shared context so partners and agents without a
+    Linear key can read it. The same issues always lead to the same channel;
+    an archived one is restored.
+  - **START WITH …**: the channel, plus a new tab running that agent as the
+    channel's orchestrator. **▾** lists the agent CLIs found on this machine
+    and sets the default. Without a hub the agent still starts, with the issues
+    in its first message.
+- Partners see the new channel in PAIR with a **JOIN** button, and a channel
+  none of your agents is in offers a pill per agent to link one.
+- Linear itself is only read: nothing here changes an issue.
+
 ## Linear key
 
 Paste a personal API key (Linear: Settings › Security & access) into the

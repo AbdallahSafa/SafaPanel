@@ -28,7 +28,7 @@ export default class SafaPanel extends View {
     this.tabs = {
       agents: new AgentsTab((cx) => pair.syncPresence(cx, true)),
       pair,
-      linear: new LinearTab(),
+      linear: new LinearTab(pair),
       usage: new UsageTab(pair),
       skills: new SkillsTab(),
       mcp: new McpTab(),

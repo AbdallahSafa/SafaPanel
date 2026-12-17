@@ -17,6 +17,7 @@ export const fake = {
   shared: new Map(),
   reset() {
     this.terminals = [];
+    this.spaces = [];
     this.panes = [];
     this.keychain.clear();
     this.noKeychain = false;
@@ -58,7 +59,7 @@ export async function hc(argv) {
 export const terminals = () => fake.terminals;
 export const agents = () => fake.terminals.filter(t => t.program?.agent || t.status);
 export const panes = () => fake.panes;
-export const spaces = () => [];
+export const spaces = () => fake.spaces ?? [];
 export const window = () => ({ visible: true });
 export const run = (command, args) => { fake.runs.push([command, args]); };
 export const home = () => fake.home;
