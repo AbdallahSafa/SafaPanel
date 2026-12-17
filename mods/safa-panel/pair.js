@@ -1028,7 +1028,8 @@ export class PairTab {
       for (const [channelId, terminal] of jobs) {
         if (!read.has(terminal)) {
           const r = await hc(["read", "--lines", "0", terminal]).catch(() => null);
-          read.set(terminal, r?.code === 0 ? r.stdout.replace(/[ \t]+$/gm, "").replace(/\n+$/, "").split("\n").slice(-SCREEN_LINES).join("\n") : null);
+          // Windows ends lines with \r\n: partners get plain \n either way.
+          read.set(terminal, r?.code === 0 ? r.stdout.replace(/\r\n?/g, "\n").replace(/[ \t]+$/gm, "").replace(/\n+$/, "").split("\n").slice(-SCREEN_LINES).join("\n") : null);
         }
         const text = read.get(terminal), key = `${channelId}/${terminal}`, sent = this.screenSent.get(key);
         // The hub forgets a screen after a minute: send again by then even if nothing moved.
@@ -1056,7 +1057,7 @@ export class PairTab {
         for (const id of wanted) {
           try {
             const r = await this.api("GET", `/api/channels/${encodeURIComponent(channelId)}/screens/${encodeURIComponent(id)}`);
-            if (r?.screen) this.screens.set(id, { text: r.screen.text, at: r.screen.updated_at });
+            if (r?.screen) this.screens.set(id, { text: String(r.screen.text ?? "").replace(/\r\n?/g, "\n"), at: r.screen.updated_at });
           } catch (e) {
             if (e.status === 404) this.screens.delete(id);
           }

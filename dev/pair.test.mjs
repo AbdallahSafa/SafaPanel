@@ -295,7 +295,7 @@ describe("PAIR tab", () => {
       return r.ok ? (await r.json()).screen.text : null;
     };
     fake.terminals = [agent("t7")];
-    fake.hcResult = (argv) => ({ code: 0, stderr: "", stdout: argv[0] === "read" ? "$ npm test   \n41 passing\n\n\n" : "" });
+    fake.hcResult = (argv) => ({ code: 0, stderr: "", stdout: argv[0] === "read" ? "$ npm test   \r\n41 passing\r\n\r\n\n" : "" });
     await connect();
     tab.shareScreens(cx);
     assert.equal(await screenOf("safa/t7"), null, "nothing is shared until SCREENS is on");
@@ -306,7 +306,7 @@ describe("PAIR tab", () => {
     assert.equal(await screenOf("safa/t7"), "$ npm test\n41 passing");
 
     await partner("POST", "/api/presence", { owner: "partner", agents: [{ channel_id: CH, terminal: "t1", name: "api-dev", role: "dev", status: "working", branch: "feat/api", doing: "sessions" }] });
-    await partner("PUT", `/api/channels/${CH}/screens/${encodeURIComponent("partner/t1")}`, { text: "Editing src/session.ts\n42 passing" });
+    await partner("PUT", `/api/channels/${CH}/screens/${encodeURIComponent("partner/t1")}`, { text: "Editing src/session.ts\r\n42 passing" });
     await tab.fetchSnapshot();
     tab.fetchScreens(cx);
     await until(() => tab.screens.has("partner/t1"), "partner's screen fetched");
