@@ -6,8 +6,8 @@ import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui
 import { mkdir } from "fs/promises";
 import { exec, hc, terminals, panes, run, home, checking, notify, readTextFile, writeTextFile, setShared } from "herdr";
 import { WebSocket } from "websocket";
-import { G, MONO, card, heading, mono, pill, empty, basename } from "./ui.js";
-import { ROLES } from "./agents.js";
+import { G, MONO, section, mono, pill, empty, basename } from "./ui.js";
+import { ROLES, meshOf } from "./agents.js";
 
 const KEYCHAIN_SERVICE = "safa-mesh-token";
 const KEYCHAIN_ACCOUNT = "safa-panel";
@@ -20,6 +20,19 @@ const ROLE_BY_ID = new Map(ROLES.map(r => [r.id, r]));
 const HUB_SNIPPET = "safa-hub --init && safa-hub";
 // Longest message body typed into a terminal by DELIVER; the agent can read the rest with mesh_inbox.
 const DELIVER_MAX = 8000;
+// AUTO types at most this many messages a minute into one agent, so two agents
+// answering each other can't run away; the rest wait their turn.
+const AUTO_PER_MINUTE = 6;
+// A shared screen: the last lines of an agent's terminal, sent this often while it changes.
+const SCREEN_LINES = 40;
+const SCREEN_EVERY = 10000;
+
+function stored(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+}
+
+// An agent's terminal, not a plain shell or a server someone started.
+const isAgent = (t) => Boolean(t.program?.agent || t.status);
 
 const configPath = () => `${home()}/.config/safa-mesh/config.json`;
 
@@ -170,6 +183,21 @@ export class PairTab {
     this.editingCtx = null; // null | "__new__" | entry.key
     this.editingCtxPinned = false;
     this.confirmDeleteCtx = null;
+
+    // AUTO, per channel: {channel id: the newest message's time when it was switched
+    // on, by the hub's clock}. Only messages after that are typed in without a click.
+    this.auto = stored("mesh.auto", {});
+    this.autoSent = new Set(); // "msg id>terminal" already typed in
+    this.autoBusy = new Set(); // msg ids being delivered now
+    this.autoTimes = new Map(); // terminal -> when AUTO last typed into it
+    this.lastSweepAt = 0;
+    // Channels where this laptop shares its agents' screens, and what was sent last.
+    this.sharing = new Set(stored("mesh.screens", []));
+    this.screenSent = new Map(); // "channel/terminal" -> {text, at}
+    this.lastScreensAt = 0;
+    // Partners' screens fetched for the shown channel: member id -> {text, at}.
+    this.screens = new Map();
+    this.peeking = null; // member id whose screen is pinned open
 
     // Retained input states (created once outside render)
     this.urlInput = InputState.new({ placeholder: "http://100.x.y.z:7474", value: this.url });
@@ -323,6 +351,9 @@ export class PairTab {
       this.lastPingAt = now;
       this.ws.write(JSON.stringify({ type: "ping" })).catch(() => {});
     }
+    if (now - this.lastSweepAt >= 10000) { this.lastSweepAt = now; this.autoSweep(cx); }
+    if (now - this.lastScreensAt >= SCREEN_EVERY) { this.lastScreensAt = now; this.shareScreens(cx); }
+    if (active) this.fetchScreens(cx);
     // Graceful HTTP polling fallback whenever WS is not live.
     const interval = active ? 5000 : 15000;
     if (this.conn !== "live" && now - this.lastPollAt >= interval) {
@@ -477,6 +508,7 @@ export class PairTab {
         if (here && !(snap.messages ?? []).some(m => m.id === msg.id)) {
           this.snapshot = { ...snap, messages: [msg, ...(snap.messages ?? [])] };
         }
+        this.autoDeliver(msg, evt.channel_id, cx);
         if (this.isForMe(msg) && !checking()) {
           const ch = this.channels.find(c => c.id === evt.channel_id);
           if (ch && !here) ch.my_unread = (Number(ch.my_unread ?? ch.unread_count) || 0) + 1;
@@ -574,10 +606,12 @@ export class PairTab {
   collectLocalLinkedAgents() {
     const paneByTerm = new Map(panes().filter(p => p.terminal).map(p => [p.terminal, p]));
     const live = terminals().filter(t => t.state === "live");
+    const byAddress = new Map(live.map(t => [t.address, t]));
     const out = [];
     for (const t of live) {
-      const channels = parseChannels(t.labels?.[MESH_LABEL]);
-      if (!channels.length) continue;
+      // Its own label, else its parent agent's: helpers are paired with the agent that started them.
+      const { channels, from } = meshOf(t, byAddress);
+      if (!channels.length || (from && !isAgent(t))) continue;
       const title = clean(t.title);
       const roleRaw = t.labels?.[ROLE_LABEL] ?? "";
       const role = ROLE_BY_ID.has(roleRaw) ? roleRaw : "dev";
@@ -793,7 +827,9 @@ export class PairTab {
   localAgentsInChannel(channelId = this.selectedChannel) {
     if (!channelId) return [];
     const live = terminals().filter(t => t.state === "live");
-    return live.filter(t => parseChannels(t.labels?.[MESH_LABEL]).includes(channelId)).map(t => ({
+    const byAddress = new Map(live.map(t => [t.address, t]));
+    const inChannel = (t) => { const m = meshOf(t, byAddress); return m.channels.includes(channelId) && (!m.from || isAgent(t)); };
+    return live.filter(inChannel).map(t => ({
       terminal: t.address,
       name: t.name || clean(t.title) || t.template || t.address,
       status: t.status ?? "idle",
@@ -884,6 +920,149 @@ export class PairTab {
         }
       } finally {
         this.delivering.delete(msg.id);
+        cx.notify();
+      }
+    });
+  }
+
+  // --- AUTO: deliver without a click ---
+
+  setAuto(channelId, on, cx) {
+    const { [channelId]: _was, ...rest } = this.auto;
+    // What is already in the inbox stays for DELIVER: AUTO starts with the next message.
+    const newest = Math.max(1, ...(this.currentSnapshot()?.messages ?? []).map(m => m.created_at || 0));
+    this.auto = on ? { ...rest, [channelId]: newest } : rest;
+    localStorage.setItem("mesh.auto", JSON.stringify(this.auto));
+    this.setFlash(on ? `AUTO on for #${channelId}: new messages go straight to your agents` : `AUTO off for #${channelId}`, cx);
+  }
+
+  // The local agents AUTO types a message into: the one it names, or for a broadcast
+  // every agent here in the channel. One for `user:<me>` is for the person and waits.
+  autoTargets(msg, channelId) {
+    const prefix = `${this.user}/`;
+    const to = msg.to_target ?? "";
+    const sender = msg.from_user === this.user && msg.from_agent?.startsWith(prefix) ? msg.from_agent.slice(prefix.length) : null;
+    const here = this.localAgentsInChannel(channelId).map(a => a.terminal).filter(t => t !== sender);
+    if (to === "all") return here;
+    if (to.startsWith(prefix)) return here.includes(to.slice(prefix.length)) ? [to.slice(prefix.length)] : [];
+    return [];
+  }
+
+  // Types an unread message into its agents if the channel is on AUTO. A blocked
+  // agent, or one already sent AUTO_PER_MINUTE this minute, is left for the next
+  // sweep; the message is marked delivered once every agent has it.
+  autoDeliver(msg, channelId, cx) {
+    const since = this.auto[channelId];
+    if (checking() || !since || !msg || msg.state !== "unread" || !this.isForMe(msg)) return;
+    if ((msg.created_at || 0) <= since || this.autoBusy.has(msg.id) || this.delivering.has(msg.id)) return;
+    const targets = this.autoTargets(msg, channelId);
+    if (!targets.length) return;
+    this.autoBusy.add(msg.id);
+    cx.spawn(async (cx) => {
+      try {
+        let waiting = 0;
+        for (const terminal of targets) {
+          const key = `${msg.id}>${terminal}`;
+          if (this.autoSent.has(key)) continue;
+          const live = terminals().find(t => t.state === "live" && t.address === terminal);
+          if (!live || !isAgent(live)) continue;
+          const now = Date.now();
+          const recent = (this.autoTimes.get(terminal) ?? []).filter(at => now - at < 60000);
+          if (live.status === "blocked" || recent.length >= AUTO_PER_MINUTE) { waiting++; continue; }
+          const r = await hc(["send", "--", terminal, this.deliveryText(msg, channelId)]).catch(e => ({ code: 1, stderr: String(e) }));
+          if (r.code !== 0) { waiting++; continue; }
+          this.autoSent.add(key);
+          this.autoTimes.set(terminal, [...recent, now]);
+        }
+        if (waiting) return;
+        await this.api("PATCH", `/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(msg.id)}`, { state: "delivered" });
+        this.patchSnapshot(channelId, snap => ({
+          messages: (snap.messages ?? []).map(m => m.id === msg.id ? { ...m, state: "delivered" } : m),
+        }));
+      } catch { /* still unread: the next sweep tries again */ } finally {
+        this.autoBusy.delete(msg.id);
+        cx.notify();
+      }
+    });
+  }
+
+  // What a WebSocket event didn't deliver: missed while offline, or held back.
+  autoSweep(cx) {
+    const channels = Object.keys(this.auto).filter(id => this.channels.some(c => c.id === id && !c.archived));
+    if (checking() || !this.configured() || !channels.length) return;
+    cx.spawn(async (cx) => {
+      for (const id of channels) {
+        try {
+          const r = await this.api("GET", `/api/channels/${encodeURIComponent(id)}/messages?state=unread&limit=100`);
+          for (const m of [...(r?.messages ?? [])].reverse()) this.autoDeliver(m, id, cx);
+        } catch { /* the next sweep retries */ }
+      }
+    });
+  }
+
+  // --- Screens: what a partner sees when they hover one of your agents ---
+
+  setSharing(channelId, on, cx) {
+    if (on) this.sharing.add(channelId); else this.sharing.delete(channelId);
+    localStorage.setItem("mesh.screens", JSON.stringify([...this.sharing]));
+    this.lastScreensAt = 0;
+    if (!on) {
+      // Take down what was shared, rather than letting it lapse.
+      for (const a of this.localAgentsInChannel(channelId)) {
+        this.screenSent.delete(`${channelId}/${a.terminal}`);
+        cx.spawn(async () => {
+          await this.api("DELETE", `/api/channels/${encodeURIComponent(channelId)}/screens/${encodeURIComponent(`${this.user}/${a.terminal}`)}`).catch(() => null);
+        });
+      }
+    }
+    this.setFlash(on ? `Sharing your agents' screens with #${channelId}` : `Stopped sharing screens with #${channelId}`, cx);
+  }
+
+  // Sends the last lines of each linked agent's terminal to the channels that share screens.
+  shareScreens(cx) {
+    if (checking() || !this.configured() || !this.sharing.size) return;
+    const jobs = [...this.sharing].flatMap(id => this.localAgentsInChannel(id).map(a => [id, a.terminal]));
+    if (!jobs.length) return;
+    cx.spawn(async () => {
+      const read = new Map();
+      for (const [channelId, terminal] of jobs) {
+        if (!read.has(terminal)) {
+          const r = await hc(["read", "--lines", "0", terminal]).catch(() => null);
+          read.set(terminal, r?.code === 0 ? r.stdout.replace(/[ \t]+$/gm, "").replace(/\n+$/, "").split("\n").slice(-SCREEN_LINES).join("\n") : null);
+        }
+        const text = read.get(terminal), key = `${channelId}/${terminal}`, sent = this.screenSent.get(key);
+        // The hub forgets a screen after a minute: send again by then even if nothing moved.
+        if (!text || (sent?.text === text && Date.now() - sent.at < 30000)) continue;
+        try {
+          await this.api("PUT", `/api/channels/${encodeURIComponent(channelId)}/screens/${encodeURIComponent(`${this.user}/${terminal}`)}`, { text });
+          this.screenSent.set(key, { text, at: Date.now() });
+        } catch { /* the next round retries */ }
+      }
+    });
+  }
+
+  // Fetches the screens shared in the shown channel, for the roster's hover and PEEK.
+  fetchScreens(cx) {
+    const snap = this.currentSnapshot();
+    if (checking() || !snap || this.fetchingScreens) return;
+    const shared = (snap.screens ?? []).filter(id => !id.startsWith(`${this.user}/`));
+    const wanted = this.peeking && !shared.includes(this.peeking) ? [...shared, this.peeking] : shared;
+    for (const id of this.screens.keys()) if (!wanted.includes(id)) this.screens.delete(id);
+    if (!wanted.length) return;
+    const channelId = snap.channel.id;
+    this.fetchingScreens = true;
+    cx.spawn(async (cx) => {
+      try {
+        for (const id of wanted) {
+          try {
+            const r = await this.api("GET", `/api/channels/${encodeURIComponent(channelId)}/screens/${encodeURIComponent(id)}`);
+            if (r?.screen) this.screens.set(id, { text: r.screen.text, at: r.screen.updated_at });
+          } catch (e) {
+            if (e.status === 404) this.screens.delete(id);
+          }
+        }
+      } finally {
+        this.fetchingScreens = false;
         cx.notify();
       }
     });
@@ -1128,9 +1307,8 @@ export class PairTab {
 
   renderSetupCard() {
     const isEdit = this.configured();
-    return card()
-      .child(heading(isEdit ? "Hub Settings" : "Connect Safa Mesh",
-        isEdit ? pill("mesh-cfg-close", "CLOSE", G.muted, false).on_click((_e, cx) => { this.showSettings = false; this.configError = null; cx.notify(); }) : null))
+    return section("pair-setup", isEdit ? "Hub Settings" : "Connect Safa Mesh",
+        isEdit ? pill("mesh-cfg-close", "CLOSE", G.muted, false).on_click((_e, cx) => { this.showSettings = false; this.configError = null; cx.notify(); }) : null, c => c
       .child(div().text_size(11.5).text_color(G.muted).child(
         this.tokenInFile
           ? "Connect to your private Tailscale Safa Mesh hub. Your bearer token is stored in ~/.config/safa-mesh/config.json (this machine has no macOS Keychain)."
@@ -1156,7 +1334,7 @@ export class PairTab {
         .child(h_flex().items_center().gap(6).px(8).py(6).rounded(10).bg(G.track).border_1().border_color(G.line)
           .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(10).text_color(G.cyan).child(HUB_SNIPPET))
           .child(pill("mesh-copy-hub", "COPY", G.cyan, false)
-            .on_click((_e, cx) => { cx.write_to_clipboard(HUB_SNIPPET); this.setFlash("Copied hub start command", cx); }))));
+            .on_click((_e, cx) => { cx.write_to_clipboard(HUB_SNIPPET); this.setFlash("Copied hub start command", cx); })))));
   }
 
   renderHeader() {
@@ -1219,14 +1397,13 @@ export class PairTab {
             this.showArchived = !this.showArchived;
             cx.spawn(async (cx) => { await this.refreshAll(cx); });
           })))
-      .when(this.showNewChannel, el => el.child(card()
-        .child(heading("New Channel"))
+      .when(this.showNewChannel, el => el.child(section("pair-new-channel", "New Channel", null, c => c
         .child(field(this.newChTitle, 28))
         .child(field(this.newChId, 28))
         .child(field(this.newChDesc, 28))
         .child(h_flex().gap(6)
           .child(pill("ch-create-go", "CREATE", G.phosphor, true).on_click((_e, cx) => this.createChannel(cx)))
-          .child(pill("ch-create-cancel", "CANCEL", G.muted, false).on_click((_e, cx) => { this.showNewChannel = false; cx.notify(); })))))
+          .child(pill("ch-create-cancel", "CANCEL", G.muted, false).on_click((_e, cx) => { this.showNewChannel = false; cx.notify(); }))))))
       .when(Boolean(active) && !this.showNewChannel, el => el.child(h_flex().items_center().gap(6).px(4)
         .child(v_flex().flex_1().min_w_0().gap(1)
           .child(div().truncate().text_size(12).text_color(G.ink).child(active.title || active.id))
@@ -1266,12 +1443,17 @@ export class PairTab {
       const agentClaims = claimsByAgent.get(m.member_id) ?? [];
       for (const c of agentClaims) matchedScopes.add(c.scope);
       const seenAge = !isMine && m.last_seen && Date.now() - m.last_seen > 120000 ? ` · ${timeAgo(m.last_seen)}` : "";
+      // A partner's agent that shares its screen: its last lines on hover, or pinned open with PEEK.
+      const screen = isMine ? null : this.screens.get(m.member_id);
+      const shares = !isMine && ((this.snapshot?.screens ?? []).includes(m.member_id) || Boolean(screen));
+      const peeking = this.peeking === m.member_id;
+      const where = [m.status || "idle", m.branch && `⎇ ${m.branch}`, m.doing].filter(Boolean).join(" · ");
 
       return v_flex().id(`mbr-${m.member_id}`).gap(3).px(8).py(6).rounded(10).cursor_pointer()
         .hover(s => s.bg(G.glassHi))
         .tooltip(isMine
           ? `Your agent (${m.terminal}) — click to focus`
-          : `Partner agent (${m.member_id}) — click to target in compose`)
+          : `${m.name || m.terminal} (${m.member_id}) · ${where}\n${screen ? `\n${screen.text.split("\n").slice(-14).join("\n")}\n\nas of ${timeAgo(screen.at) || "now"} · ` : shares ? "\n" : "\n(not sharing its screen) · "}click to target in compose`)
         .on_click((_e, cx) => {
           if (isMine) run("agent.focus", { terminal: m.terminal });
           else { this.composeTarget = m.member_id; this.setFlash(`Composing to ${m.member_id}`, cx); }
@@ -1282,7 +1464,14 @@ export class PairTab {
           .child(div().flex_1().min_w_0().truncate().text_size(12).text_color(G.ink).child(m.name || m.terminal))
           .child(div().flex_none().px(5).py(1).rounded_full().border_1().border_color(role.color).bg(`${role.color}20`)
             .font_family(MONO).text_size(9).text_color(role.color).child(role.short))
-          .child(mono(isMine ? `you/${short(m.terminal, 14)}` : `@${short(m.owner, 14)}`, isMine ? G.phosphor : G.violet, 9.5).flex_none()))
+          .child(mono(isMine ? `you/${short(m.terminal, 14)}` : `@${short(m.owner, 14)}`, isMine ? G.phosphor : G.violet, 9.5).flex_none())
+          .when(shares, el => el.child(pill(`peek-${m.member_id}`, peeking ? "▾ PEEK" : "▸ PEEK", G.violet, peeking).text_size(9).px(6).flex_none()
+            .tooltip(peeking ? "Hide its screen" : "Keep its screen open here")
+            .on_click((_e, cx) => { this.peeking = peeking ? null : m.member_id; this.fetchScreens(cx); cx.notify(); }))))
+        .when(peeking, el => el.child(v_flex().ml(14).p(7).rounded(8).bg(G.base).border_1().border_color(`${G.violet}55`)
+          .children((screen?.text ?? "waiting for its screen…").split("\n").slice(-24).map(line =>
+            div().truncate().font_family(MONO).text_size(8.5).text_color(G.muted).child(line || " ")))
+          .when(Boolean(screen), e => e.child(mono(`as of ${timeAgo(screen?.at) || "now"}`, G.dim, 8.5).pt(3)))))
         .child(h_flex().flex_wrap().items_center().gap(6).pl(14)
           .child(mono(`${m.status || "idle"}${seenAge}`, statusColor, 9.5))
           .when(Boolean(m.branch), el => el.child(mono(`⎇ ${short(m.branch, 28)}`, G.cyan, 9.5)))
@@ -1296,8 +1485,15 @@ export class PairTab {
 
     const orphanClaims = claims.filter(c => !matchedScopes.has(c.scope));
 
-    return card()
-      .child(heading("Linked Agents", mono(`${members.length} linked`, members.length ? G.phosphor : G.dim, 10)))
+    const chId = this.selectedChannel;
+    const sharing = this.sharing.has(chId);
+    return section("pair-roster", "Linked Agents", h_flex().items_center().gap(6)
+      .child(mono(`${members.length} linked`, members.length ? G.phosphor : G.dim, 10))
+      .child(pill("roster-screens", "SCREENS", G.violet, sharing).text_size(9).px(6)
+        .tooltip(sharing
+          ? "Your agents' screens are shared here: partners see each one's last lines. Click to stop."
+          : "Let partners in this channel see the last lines of each of your linked agents' terminals. Whatever is on screen is shared, so leave it off around secrets.")
+        .on_click((_e, cx) => this.setSharing(chId, !sharing, cx))), c => c
       .when(!ordered.length, el => el.child(empty("no agents linked — use +PAIR in AGENTS tab")))
       .when(ordered.length > 0, el => el.child(v_flex().gap(2).children(ordered.map(renderMember))))
       .when(orphanClaims.length > 0, el => el.child(v_flex().gap(4).pt(4).border_t_1().border_color(G.line)
@@ -1306,7 +1502,7 @@ export class PairTab {
           div().id(`oclm-${idx}`).px(6).py(2).rounded_full().bg(`${G.amber}1a`).border_1().border_color(`${G.amber}55`)
             .font_family(MONO).text_size(9.5).text_color(G.amber)
             .tooltip(`${c.agent}${c.note ? ` — ${c.note}` : ""}`)
-            .child(`⚑ ${c.scope} (${c.owner})`))))));
+            .child(`⚑ ${c.scope} (${c.owner})`)))))));
   }
 
   renderInboxCard() {
@@ -1395,13 +1591,20 @@ export class PairTab {
     const targets = [["all", "ALL"], ...members.map(m => [m.member_id, short(m.owner === this.user ? `you/${m.terminal}` : `${m.owner}/${m.name || m.terminal}`, 20)])];
     const composeTo = this.composeTargetValid() ? this.composeTarget : "all";
 
-    return card()
-      .child(heading("Inbox", h_flex().items_center().gap(6)
+    const chId = this.selectedChannel;
+    const auto = Boolean(this.auto[chId]);
+    return section("pair-inbox", "Inbox", h_flex().items_center().gap(6)
         .child(mono(unread ? `${unread} unread` : `${shown.length}`, unread ? G.amber : G.dim, 10))
+        .child(pill("inbox-auto", "AUTO", G.phosphor, auto)
+          .text_size(9).px(6)
+          .tooltip(auto
+            ? `AUTO is on: new messages for your agents here are typed into them without a click (at most ${AUTO_PER_MINUTE} a minute each, never into one waiting on you). Click to go back to DELIVER.`
+            : "Let agents talk without you: new messages for your linked agents in this channel are typed straight into them. Anyone with the hub token can then prompt your agents, so use it with people you trust.")
+          .on_click((_e, cx) => this.setAuto(chId, !auto, cx)))
         .child(pill("inbox-filter", this.showAllMessages ? "ALL" : "ACTIVE", G.muted, this.showAllMessages)
           .text_size(9).px(6)
           .tooltip(this.showAllMessages ? "Showing dismissed too" : "Hiding dismissed messages")
-          .on_click((_e, cx) => { this.showAllMessages = !this.showAllMessages; cx.notify(); }))))
+          .on_click((_e, cx) => { this.showAllMessages = !this.showAllMessages; cx.notify(); })), c => c
       .when(!shown.length, el => el.child(empty("no messages in this channel")))
       .when(shown.length > 0, el => el.child(v_flex().gap(6).children(shown.slice(0, 25).map(renderMsg))))
       .child(v_flex().gap(5).pt(6).border_t_1().border_color(G.line)
@@ -1413,7 +1616,7 @@ export class PairTab {
         .child(h_flex().items_center().gap(6)
           .child(div().flex_1().min_w_0().child(field(this.composeInput, 28)))
           .child(pill("cmp-send", "SEND", G.cyan, true).px(9)
-            .on_click((_e, cx) => this.sendCompose(cx)))));
+            .on_click((_e, cx) => this.sendCompose(cx))))));
   }
 
   renderContextEditor() {
@@ -1483,16 +1686,15 @@ export class PairTab {
         .when(isEditing, el => el.child(this.renderContextEditor()));
     };
 
-    return card()
-      .child(heading("Shared Context", h_flex().items_center().gap(5)
+    return section("pair-context", "Shared Context", h_flex().items_center().gap(5)
         .child(pill("ctx-export", "EXPORT MD", G.cyan, false).text_size(9.5).px(7)
           .tooltip("Copy channel context as Markdown to clipboard")
           .on_click((_e, cx) => this.exportMarkdown(cx)))
         .child(pill("ctx-new", this.editingCtx === "__new__" ? "✕" : "+ NOTE", G.phosphor, this.editingCtx === "__new__").text_size(9.5).px(7)
-          .on_click((_e, cx) => this.openNewContext(cx)))))
+          .on_click((_e, cx) => this.openNewContext(cx))), c => c
       .when(this.editingCtx === "__new__", el => el.child(this.renderContextEditor()))
       .when(!entries.length && this.editingCtx !== "__new__", el => el.child(empty("no shared context notes yet")))
-      .when(entries.length > 0, el => el.child(v_flex().gap(6).children(entries.map(renderEntry))));
+      .when(entries.length > 0, el => el.child(v_flex().gap(6).children(entries.map(renderEntry)))));
   }
 
   render() {

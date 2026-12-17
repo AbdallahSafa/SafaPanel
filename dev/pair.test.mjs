@@ -223,6 +223,120 @@ describe("PAIR tab", () => {
     }
   });
 
+  it("pairs an agent's helpers with it, but not the plain programs it started", async () => {
+    fake.terminals = [
+      agent("t7"),
+      agent("t8", { labels: {}, parent: "t7" }),
+      agent("t9", { labels: {}, parent: "t8" }),
+      agent("t10", { labels: {}, parent: "t7", status: undefined, program: { name: "caffeinate" } }),
+      agent("t11", { labels: { "safa.mesh": "other" }, parent: "t7" }),
+    ];
+    await connect();
+    const mine = () => tab.currentSnapshot().members.filter(m => m.owner === "safa").map(m => m.member_id).sort();
+    await until(() => mine().length === 3, "agent and its helpers in the roster");
+    assert.deepEqual(mine(), ["safa/t7", "safa/t8", "safa/t9"]);
+  });
+
+  describe("AUTO", () => {
+    const sends = () => fake.hcCalls.filter(c => c[0] === "send");
+    const stateOf = async (id) => (await partner("GET", `/api/channels/${CH}/messages?limit=200`)).messages.find(m => m.id === id).state;
+
+    it("is off until switched on, then types new messages into every agent here", async () => {
+      fake.terminals = [agent("t7"), agent("t8", { labels: {}, parent: "t7" })];
+      await connect();
+      const before = await partnerSays("all", "sent before AUTO");
+      await until(() => inbox().some(m => m.id === before.id), "message over WS");
+      click(tab, "inbox-auto", cx);
+      tab.autoSweep(cx);
+
+      const msg = await partnerSays("all", "who owns sessions?");
+      await until(() => inbox().find(m => m.id === msg.id)?.state === "delivered", "auto delivered");
+      assert.deepEqual(sends().map(c => c[2]).sort(), ["t7", "t8"]);
+      assert.ok(sends().every(c => c[3].includes("who owns sessions?")), "nothing from before AUTO was typed in");
+      assert.equal(await stateOf(msg.id), "delivered");
+      assert.equal(await stateOf(before.id), "unread");
+    });
+
+    it("leaves a message for the person alone, and waits for a blocked agent", async () => {
+      fake.terminals = [agent("t7", { status: "blocked" })];
+      await connect();
+      click(tab, "inbox-auto", cx);
+      const mine = await partnerSays("user:safa", "for the human");
+      const direct = await partnerSays("safa/t7", "for the agent");
+      await until(() => inbox().some(m => m.id === direct.id), "messages over WS");
+      tab.autoSweep(cx);
+      await until(() => !tab.autoBusy.size, "sweep settled");
+      assert.equal(sends().length, 0);
+
+      fake.terminals = [agent("t7")];
+      tab.autoSweep(cx);
+      await until(() => sends().length === 1, "delivered once unblocked");
+      assert.ok(sends()[0][3].includes("for the agent"));
+      await until(() => inbox().find(m => m.id === direct.id)?.state === "delivered", "marked delivered");
+      assert.equal(await stateOf(mine.id), "unread");
+    });
+
+    it("types at most six messages a minute into one agent", async () => {
+      fake.terminals = [agent("t7")];
+      await connect();
+      click(tab, "inbox-auto", cx);
+      const sent = [];
+      for (let i = 0; i < 8; i++) sent.push(await partnerSays("safa/t7", `ping ${i}`));
+      await until(() => inbox().filter(m => sent.some(x => x.id === m.id)).length === 8 && !tab.autoBusy.size, "all in");
+      tab.autoSweep(cx);
+      await until(() => sends().length >= 6 && !tab.autoBusy.size, "first six delivered");
+      assert.equal(sends().length, 6);
+    });
+  });
+
+  it("shares its agents' screens only when asked, and shows a partner's on hover and PEEK", async () => {
+    const screenOf = async (member) => {
+      const r = await fetch(`${url}/api/channels/${CH}/screens/${encodeURIComponent(member)}`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      return r.ok ? (await r.json()).screen.text : null;
+    };
+    fake.terminals = [agent("t7")];
+    fake.hcResult = (argv) => ({ code: 0, stderr: "", stdout: argv[0] === "read" ? "$ npm test   \n41 passing\n\n\n" : "" });
+    await connect();
+    tab.shareScreens(cx);
+    assert.equal(await screenOf("safa/t7"), null, "nothing is shared until SCREENS is on");
+
+    click(tab, "roster-screens", cx);
+    tab.shareScreens(cx);
+    await until(() => tab.screenSent.size === 1, "screen sent");
+    assert.equal(await screenOf("safa/t7"), "$ npm test\n41 passing");
+
+    await partner("POST", "/api/presence", { owner: "partner", agents: [{ channel_id: CH, terminal: "t1", name: "api-dev", role: "dev", status: "working", branch: "feat/api", doing: "sessions" }] });
+    await partner("PUT", `/api/channels/${CH}/screens/${encodeURIComponent("partner/t1")}`, { text: "Editing src/session.ts\n42 passing" });
+    await tab.fetchSnapshot();
+    tab.fetchScreens(cx);
+    await until(() => tab.screens.has("partner/t1"), "partner's screen fetched");
+    const tip = find(tab.render(), "mbr-partner/t1").tooltip;
+    assert.match(tip, /working · ⎇ feat\/api · sessions/);
+    assert.match(tip, /42 passing/);
+    assert.ok(!texts(tab.render()).includes("42 passing"), "not drawn until pinned");
+    click(tab, "peek-partner/t1", cx);
+    assert.ok(texts(tab.render()).includes("42 passing"));
+
+    click(tab, "roster-screens", cx);
+    for (let i = 0; i < 50 && await screenOf("safa/t7") !== null; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(await screenOf("safa/t7"), null, "switching SCREENS off takes it down");
+  });
+
+  it("folds a section from its heading and keeps it folded", async () => {
+    await connect();
+    assert.ok(find(tab.render(), "cmp-send"));
+    click(tab, "fold-pair-inbox", cx);
+    try {
+      assert.equal(find(tab.render(), "cmp-send"), null, "the inbox's body is gone");
+      assert.ok(find(tab.render(), "inbox-auto"), "its heading's pills stay");
+      assert.ok(find(tab.render(), "cmp-to-all") === null && texts(tab.render()).includes("▸"));
+      assert.deepEqual(JSON.parse(localStorage.getItem("folds")), { "pair-inbox": true });
+    } finally {
+      click(tab, "fold-pair-inbox", cx);
+    }
+    assert.ok(find(tab.render(), "cmp-send"));
+  });
+
   it("falls back to polling when the hub goes away", async () => {
     await connect();
     await hub.close();

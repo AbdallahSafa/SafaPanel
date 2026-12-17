@@ -410,6 +410,7 @@ export function createMcpHandler(options = {}) {
         branch: identity.branch,
         channels: identity.channels,
         defaultChannel: identity.defaultChannel,
+        inherited_from: identity.inheritedFrom ?? null,
         memberId: identity.memberId,
         hubUrl: displayHubUrl(identity.hubUrl),
         configured: Boolean(config.url && config.token),

@@ -15,10 +15,12 @@ Transport: Private Tailscale mesh (`http://<tailscale-ip>:7474` + `ws://<tailsca
      (Unlinking clears it: `hc label <terminal_addr> safa.mesh=`).
    - Multi-channel support: comma-separated channel IDs are allowed in `safa.mesh` (e.g. `auth-refactor,sprint-14`), with the first listed channel as the default when a tool omits `channel`. Single channel ID (e.g. `auth-refactor`) is the normal case.
    - An unlinked terminal calling `safa-mesh` MCP tools is denied access to channels, context, and messages.
+   - Sub-agents inherit: a terminal with no valid channel of its own uses the channels of its nearest linked ancestor (the `parent` chain of `hc get`, see §7). Its own label always wins, and unlinking the ancestor revokes its sub-agents on their next tool call. Inheritance only grants MCP access under the sub-agent's own member id; presence is still published per labelled terminal.
 
 2. **No surprise auto-injection:**
    - Agents pull shared context and inbox messages via MCP tools.
    - Incoming messages push in real time over WebSocket to `SafaPanel`, where the human sees a card/toast and explicitly clicks **Deliver** (runs `hc send <terminal> ...`), **Reply** (answers directly as human), or **Dismiss**.
+   - The one exception is a channel the human switched to **AUTO** in the Inbox: there `SafaPanel` runs the same `hc send` itself for messages addressed to a linked local agent or to `all` that arrive after the switch (never `user:<handle>`, never into a `blocked` agent, at most 6 a minute per agent). The setting is local to that panel (`localStorage` `mesh.auto`).
 
 3. **Zero-dependency portability:**
    - Hub and MCP use Node 22 built-ins only (`node:sqlite` `DatabaseSync` with `--disable-warning=ExperimentalWarning`, custom RFC 6455 WebSocket server in `mesh/hub/ws.mjs`). No `npm install` required on either laptop.
@@ -161,7 +163,7 @@ Error shape: `{ "error": { "code": "...", "message": "..." } }`.
 - `POST /api/channels` `{ "id"?, "title", "description"?, "created_by" }` → `201 { "channel": ... }`
 - `PATCH /api/channels/:id` `{ "title"?, "description"?, "archived"? }` → `{ "channel": ... }`
 - `DELETE /api/channels/:id` → `{ "ok": true }`
-- `GET /api/channels/:id/snapshot` → `{ "channel", "members", "context", "messages", "claims" }`
+- `GET /api/channels/:id/snapshot` → `{ "channel", "members", "context", "messages", "claims", "screens" }` (`screens`: member ids that currently have a fresh screen preview, see below)
 - `GET /api/channels/:id/export` → `{ "markdown": "..." }` (formatted Markdown summary of pinned & all context notes)
 
 ### Roster sync (called by `SafaPanel` every tick / on change, and on link/unlink)
@@ -185,6 +187,15 @@ Error shape: `{ "error": { "code": "...", "message": "..." } }`.
 - `GET /api/channels/:id/claims` → `{ "claims": [...] }`
 - `PUT /api/channels/:id/claims` `{ "scope", "owner", "agent", "note"? }` → `{ "claim": ... }`, broadcasts `claim.updated`.
 - `DELETE /api/channels/:id/claims?scope=...` → `{ "ok": true }`, broadcasts `claim.deleted`.
+
+### Agent screen previews (ephemeral)
+The latest screen text of an agent, for partners to glance at. Kept in hub memory only: never written to SQLite, never broadcast over WebSocket, gone when the hub restarts.
+`:member` is the member id `owner/terminal`, URL-encoded as one path segment (`safa%2Ft7`); it must have a valid owner and terminal (§4), otherwise `400 validation_error`. An unknown channel answers `404 not_found`.
+- `PUT /api/channels/:id/screens/:member` `{ "text": string }` → `{ "ok": true }`
+  - Replaces the stored screen for that member. `text` must be a non-empty string (`400 validation_error` otherwise); only its LAST 16384 characters are kept.
+- `GET /api/channels/:id/screens/:member` → `{ "screen": { "member_id", "text", "updated_at" } }`, or `404 not_found` when there is none or it is older than 60 seconds.
+- `DELETE /api/channels/:id/screens/:member` → `{ "ok": true }` (also when there was none).
+- Screens older than 60 seconds (`createHub({ screenMaxAgeMs })`; the clock is injectable as `createHub({ now })` for tests) are pruned lazily, whenever the channel's screens are next read or written. Deleting a channel drops its screens.
 
 ---
 
@@ -220,11 +231,12 @@ Identity resolution (`mesh/mcp/identity.mjs`):
    - `labels["safa.role"]` → `role` (default `"dev"`)
    - `name` / `title` / `terminal` → `agentName`
    - `cwd` → `branch` (via `git rev-parse --abbrev-ref HEAD` if in git repo)
-4. If `channels.length === 0`, ALL tools except `mesh_status` return `{ isError: true, content: [{ type: "text", text: "This agent terminal is not linked to any Safa Mesh channel. Link it from SafaPanel (AGENTS -> + LINK) first." }] }`.
-5. If a tool accepts optional `channel`, verify it is in `identity.channels`; otherwise refuse with an access error.
+4. Sub-agent inheritance: if that label gives no valid channel and `SAFA_MESH_CHANNELS` is not set, follow the `parent` field of the terminal's details upwards (`hc get <parent> --json`, at most 16 hops, stopping on a cycle or a parent that cannot be read) and use the channels of the nearest ancestor that has valid ones. `identity.inheritedFrom` is that ancestor's address, or `null` when the channels are the terminal's own (or there are none). Only channels are inherited; terminal, member id, name and role stay the sub-agent's own. Nothing is cached, so the ancestor's label is re-read on every call.
+5. If `channels.length === 0`, ALL tools except `mesh_status` return `{ isError: true, content: [{ type: "text", text: "This agent terminal is not linked to any Safa Mesh channel. Link it from SafaPanel (AGENTS -> +PAIR) first." }] }`.
+6. If a tool accepts optional `channel`, verify it is in `identity.channels`; otherwise refuse with an access error.
 
 ### Tools
-1. `mesh_status` — returns `{ linked: boolean, user, terminal, agentName, role, channels, hubUrl }`.
+1. `mesh_status` — returns `{ linked: boolean, user, terminal, agentName, role, branch, channels, defaultChannel, inherited_from, memberId, hubUrl, configured }` (`inherited_from`: address of the ancestor terminal the channels come from, or `null`).
 2. `mesh_roster` (`{ channel? }`) — lists linked agents in the channel + active claims.
 3. `mesh_context_list` (`{ channel?, tag? }`) — lists shared context keys, titles, tags, pinned, version, updated_by, updated_at.
 4. `mesh_context_read` (`{ key, channel?, include_revisions? }`) (keys must match `/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/`, checked before any request so `.`/`..` can never become URL dot-segments) — reads full content (and optional revision history) of a context note.

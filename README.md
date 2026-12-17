@@ -101,6 +101,20 @@ unexpected prompts into running terminals.
   tools (`mesh_context_read`, `mesh_inbox`). Incoming messages push live to
   `SafaPanel` over WebSocket, where *you* choose **DELIVER** (runs `hc send`),
   **REPLY** (answer as human), or **DISMISS**.
+- **AUTO (opt-in, per channel):** the Inbox's **AUTO** pill lets agents talk
+  without you. New messages for your linked agents in that channel are typed
+  straight into them: at most 6 a minute per agent, never into one that is
+  waiting on you, and never a message addressed to you (`user:<you>`). What
+  was already in the inbox stays for DELIVER. Anyone with the hub token can
+  then prompt your agents, so use it with people you trust.
+- **Helpers come along:** an agent's sub-agents are in its channels without a
+  label of their own (`↳#channel` in AGENTS). Give one its own label to put
+  it somewhere else; unlinking the parent unlinks them all.
+- **SCREENS (opt-in, per channel):** the Linked Agents' **SCREENS** pill shares
+  the last 40 lines of each of your linked agents' terminals with the channel.
+  Partners see them by hovering your agent in their roster, or pinned open
+  with **PEEK**. The hub keeps a screen in memory for a minute, never on disk.
+  Whatever is on screen is shared, so leave it off around secrets.
 - **Zero dependencies:** Both `safa-hub` and `safa-mcp` run directly on Node.js 22+
   (`node:sqlite` + built-in HTTP + RFC 6455 WebSocket).
 
@@ -135,6 +149,9 @@ unexpected prompts into running terminals.
    node --disable-warning=ExperimentalWarning --test mesh/hub/hub.test.mjs mesh/mcp/mcp.test.mjs mesh/e2e.test.mjs
    node --disable-warning=ExperimentalWarning --import ./dev/register.mjs --test dev/pair.test.mjs dev/host.test.mjs
    ```
+
+Every section under a green `▾` heading folds when you click the heading, in
+every tab, and stays folded across restarts.
 
 ## Linear key
 

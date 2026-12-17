@@ -1152,6 +1152,244 @@ describe('Hub HTTP REST & RFC 6455 WebSocket integration', () => {
   });
 });
 
+// --- 2b. Agent screen previews (memory only) ---
+
+describe('Agent screen previews', () => {
+  const TOKEN = 'screen-preview-token-0123456789';
+  const MAX_AGE_MS = 60000;
+  let hub;
+  let info;
+  let clock = 1_000_000;
+
+  before(async () => {
+    hub = createHub({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: ':memory:',
+      token: TOKEN,
+      heartbeatIntervalMs: 0,
+      now: () => clock,
+    });
+    info = await hub.listen();
+    for (const title of ['Alpha', 'Beta']) {
+      const created = await api('POST', '/api/channels', { body: { title, created_by: 'safa' } });
+      assert.equal(created.status, 201);
+    }
+  });
+
+  after(async () => {
+    await hub.close();
+  });
+
+  async function api(method, pathname, { body, token = TOKEN } = {}) {
+    const headers = {};
+    if (token !== null) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const res = await fetch(`${info.url}${pathname}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, json: await res.json() };
+  }
+
+  const screenPath = (channel, member) =>
+    `/api/channels/${channel}/screens/${encodeURIComponent(member)}`;
+
+  it('requires the bearer token on every screen route', async () => {
+    for (const method of ['PUT', 'GET', 'DELETE']) {
+      for (const token of [null, 'X'.repeat(TOKEN.length)]) {
+        const res = await api(method, screenPath('alpha', 'safa/t1'), {
+          token,
+          body: method === 'PUT' ? { text: 'hi' } : undefined,
+        });
+        assert.equal(res.status, 401, `${method} with token ${token}`);
+        assert.equal(res.json.error.code, 'unauthorized');
+      }
+    }
+    const none = await api('GET', screenPath('alpha', 'safa/t1'));
+    assert.equal(none.status, 404, 'an unauthorized PUT must not store anything');
+  });
+
+  it('stores, returns, replaces and deletes the latest screen of a member', async () => {
+    const put = await api('PUT', screenPath('alpha', 'safa/t1'), { body: { text: 'first' } });
+    assert.equal(put.status, 200);
+    assert.deepEqual(put.json, { ok: true });
+
+    clock += 5;
+    await api('PUT', screenPath('alpha', 'safa/t1'), { body: { text: 'second' } });
+    const got = await api('GET', screenPath('alpha', 'safa/t1'));
+    assert.equal(got.status, 200);
+    assert.deepEqual(got.json, {
+      screen: { member_id: 'safa/t1', text: 'second', updated_at: clock },
+    });
+
+    // Terminals on another machine contain a slash themselves.
+    await api('PUT', screenPath('alpha', 'omar/laptop/t4'), { body: { text: 'remote' } });
+    const remote = await api('GET', screenPath('alpha', 'omar/laptop/t4'));
+    assert.equal(remote.json.screen.member_id, 'omar/laptop/t4');
+
+    // Screens belong to one channel.
+    const otherChannel = await api('GET', screenPath('beta', 'safa/t1'));
+    assert.equal(otherChannel.status, 404);
+    assert.equal(otherChannel.json.error.code, 'not_found');
+
+    const del = await api('DELETE', screenPath('alpha', 'safa/t1'));
+    assert.equal(del.status, 200);
+    assert.deepEqual(del.json, { ok: true });
+    const gone = await api('GET', screenPath('alpha', 'safa/t1'));
+    assert.equal(gone.status, 404);
+    assert.equal(gone.json.error.code, 'not_found');
+    // Deleting again is harmless.
+    assert.equal((await api('DELETE', screenPath('alpha', 'safa/t1'))).status, 200);
+    assert.equal((await api('DELETE', screenPath('alpha', 'omar/laptop/t4'))).status, 200);
+  });
+
+  it('keeps only the last 16384 characters', async () => {
+    const text = 'a'.repeat(100) + 'b'.repeat(16384 - 1) + 'Z';
+    await api('PUT', screenPath('alpha', 'safa/t2'), { body: { text } });
+    const got = await api('GET', screenPath('alpha', 'safa/t2'));
+    assert.equal(got.json.screen.text.length, 16384);
+    assert.equal(got.json.screen.text, text.slice(-16384));
+    assert.ok(got.json.screen.text.endsWith('bZ'));
+    assert.ok(!got.json.screen.text.includes('a'));
+
+    const exact = 'c'.repeat(16384);
+    await api('PUT', screenPath('alpha', 'safa/t2'), { body: { text: exact } });
+    assert.equal((await api('GET', screenPath('alpha', 'safa/t2'))).json.screen.text, exact);
+    await api('DELETE', screenPath('alpha', 'safa/t2'));
+  });
+
+  it('rejects empty or non-string text, bad member ids and unknown channels', async () => {
+    for (const body of [{}, { text: '' }, { text: 42 }, { text: null }, { text: ['x'] }]) {
+      const res = await api('PUT', screenPath('alpha', 'safa/t3'), { body });
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(res.json.error.code, 'validation_error');
+    }
+    assert.equal((await api('GET', screenPath('alpha', 'safa/t3'))).status, 404);
+
+    for (const member of ['safa', '/t1', 'safa/', 'sa fa/t1', 'safa/t 1', 'a,b/t1']) {
+      for (const method of ['PUT', 'GET', 'DELETE']) {
+        const res = await api(method, screenPath('alpha', member), {
+          body: method === 'PUT' ? { text: 'x' } : undefined,
+        });
+        assert.equal(res.status, 400, `${method} ${member}`);
+        assert.equal(res.json.error.code, 'validation_error');
+      }
+    }
+    // An unencoded slash is a different route, not a member id.
+    const unencoded = await api('PUT', '/api/channels/alpha/screens/safa/t1', { body: { text: 'x' } });
+    assert.equal(unencoded.status, 404);
+
+    for (const method of ['PUT', 'GET', 'DELETE']) {
+      const res = await api(method, screenPath('nope', 'safa/t1'), {
+        body: method === 'PUT' ? { text: 'x' } : undefined,
+      });
+      assert.equal(res.status, 404, method);
+      assert.equal(res.json.error.code, 'not_found');
+    }
+  });
+
+  it('expires screens after 60 seconds and lists only fresh ones in the snapshot', async () => {
+    await api('PUT', screenPath('alpha', 'safa/old'), { body: { text: 'old' } });
+    clock += 30000;
+    await api('PUT', screenPath('alpha', 'safa/new'), { body: { text: 'new' } });
+
+    let snap = await api('GET', '/api/channels/alpha/snapshot');
+    assert.deepEqual(snap.json.screens.sort(), ['safa/new', 'safa/old']);
+    assert.deepEqual((await api('GET', '/api/channels/beta/snapshot')).json.screens, []);
+
+    // Exactly at the limit is still fresh; one millisecond later it is gone.
+    clock += MAX_AGE_MS - 30000;
+    assert.equal((await api('GET', screenPath('alpha', 'safa/old'))).status, 200);
+    clock += 1;
+    const expired = await api('GET', screenPath('alpha', 'safa/old'));
+    assert.equal(expired.status, 404);
+    assert.equal(expired.json.error.code, 'not_found');
+
+    snap = await api('GET', '/api/channels/alpha/snapshot');
+    assert.deepEqual(snap.json.screens, ['safa/new']);
+
+    clock += MAX_AGE_MS;
+    snap = await api('GET', '/api/channels/alpha/snapshot');
+    assert.deepEqual(snap.json.screens, []);
+    assert.equal((await api('GET', screenPath('alpha', 'safa/new'))).status, 404);
+  });
+
+  it('honours the screenMaxAgeMs option', async () => {
+    let t = 0;
+    const shortHub = createHub({
+      host: '127.0.0.1',
+      port: 0,
+      token: TOKEN,
+      heartbeatIntervalMs: 0,
+      screenMaxAgeMs: 100,
+      now: () => t,
+    });
+    const shortInfo = await shortHub.listen();
+    try {
+      const call = (method, pathname, body) =>
+        fetch(`${shortInfo.url}${pathname}`, {
+          method,
+          headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+      await call('POST', '/api/channels', { title: 'Alpha', created_by: 'safa' });
+      await call('PUT', screenPath('alpha', 'safa/t1'), { text: 'x' });
+      t = 100;
+      assert.equal((await call('GET', screenPath('alpha', 'safa/t1'))).status, 200);
+      t = 101;
+      assert.equal((await call('GET', screenPath('alpha', 'safa/t1'))).status, 404);
+    } finally {
+      await shortHub.close();
+    }
+  });
+
+  it('drops the screens of a deleted channel, stores nothing in SQLite and broadcasts nothing', async () => {
+    const conn = await connectRawWs({
+      port: info.port,
+      pathAndQuery: `/ws?token=${encodeURIComponent(TOKEN)}`,
+    });
+    assert.equal(conn.statusCode, 101);
+    const sent = [];
+    const realBroadcast = hub.ws.broadcast;
+    hub.ws.broadcast = (event) => {
+      sent.push(event.type);
+      return realBroadcast(event);
+    };
+    try {
+      await api('PUT', screenPath('beta', 'safa/t1'), { body: { text: 'SECRET-SCREEN-TEXT' } });
+      await api('GET', screenPath('beta', 'safa/t1'));
+      await api('DELETE', screenPath('beta', 'safa/t1'));
+      await api('PUT', screenPath('beta', 'safa/t1'), { body: { text: 'SECRET-SCREEN-TEXT' } });
+      assert.deepEqual(sent, []);
+
+      const tables = hub.db.sqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all();
+      assert.ok(tables.length > 0);
+      for (const { name } of tables) {
+        assert.ok(!/screen/i.test(name), name);
+        const rows = hub.db.sqlite.prepare(`SELECT * FROM "${name}"`).all();
+        assert.ok(!JSON.stringify(rows).includes('SECRET-SCREEN-TEXT'), name);
+      }
+
+      assert.equal((await api('DELETE', '/api/channels/beta')).status, 200);
+      assert.deepEqual(sent, ['channel.updated']);
+      assert.equal((await api('GET', screenPath('beta', 'safa/t1'))).status, 404);
+
+      // A channel recreated under the same id starts without screens.
+      await api('POST', '/api/channels', { body: { title: 'Beta', created_by: 'safa' } });
+      const again = await api('GET', screenPath('beta', 'safa/t1'));
+      assert.equal(again.status, 404);
+      assert.deepEqual((await api('GET', '/api/channels/beta/snapshot')).json.screens, []);
+    } finally {
+      hub.ws.broadcast = realBroadcast;
+      conn.client.close();
+    }
+  });
+});
+
 // --- 3. CLI & Executable safa-hub Tests ---
 
 describe('CLI flags, --init, and mesh/bin/safa-hub binary', () => {

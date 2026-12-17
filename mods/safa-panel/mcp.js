@@ -6,7 +6,7 @@ import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { exec, appHome, checking, home, notify, readTextFile, run, settings, terminals } from "herdr";
 import { hostJson, cli, openUrl } from "./host.js";
-import { G, card, heading, mono, pill, empty, basename } from "./ui.js";
+import { G, card, section, mono, pill, empty, basename } from "./ui.js";
 import { ACTIONS, SHOTS, shots } from "./mcp-apps.js";
 
 // Windows editors may save a file with a byte-order mark, which JSON.parse refuses.
@@ -307,12 +307,10 @@ export class McpTab {
         .child(mono("Thumbnails need the Screen Recording permission: allow Herdr, restart it, then ↻.", G.amber, 10.5))
         .child(h_flex().child(pill("mcp-allow", "open settings", G.amber, true)
           .on_click(() => { openUrl(SCREEN_RECORDING); })))))
-      .when(apps.length > 0, el => el.child(card().gap(4)
-        .child(heading("desktop apps", MAC ? mono("click to open", G.dim, 10) : null))
-        .children(apps.map(r => this.appRow(r, (width ?? 340) / (Number(settings().zoom) || 1) - 50)))))
-      .when(rest.length > 0, el => el.child(card().gap(4)
-        .child(heading("other servers", mono(String(rest.length), G.muted, 10.5)))
-        .children(rest.map(r => this.row(r)))))
+      .when(apps.length > 0, el => el.child(section("mcp-apps", "desktop apps", MAC ? mono("click to open", G.dim, 10) : null,
+        c => c.children(apps.map(r => this.appRow(r, (width ?? 340) / (Number(settings().zoom) || 1) - 50)))).gap(4)))
+      .when(rest.length > 0, el => el.child(section("mcp-rest", "other servers", mono(String(rest.length), G.muted, 10.5),
+        c => c.children(rest.map(r => this.row(r)))).gap(4)))
       .when(this.failed.length > 0, el => el.child(mono(`not read: ${this.failed.join(", ")}`, G.dim, 10)));
   }
 

@@ -712,6 +712,198 @@ describe("identity.mjs unit tests", () => {
     assert.equal(revoked.content[0].text, UNLINKED_ERROR_MESSAGE);
   });
 
+  // Fake `hc get <addr> --json` over a map of terminals; records every lookup.
+  function fakeHcTree(terminals) {
+    const gets = [];
+    const exec = (cmd, args) => {
+      if (cmd === "/mock/hc" && args[0] === "get") {
+        gets.push(args[1]);
+        const found = terminals[args[1]];
+        return found
+          ? { ok: true, stdout: JSON.stringify({ address: args[1], ...found }), stderr: "" }
+          : { ok: false, stdout: "", stderr: "not found" };
+      }
+      return { ok: false, stdout: "", stderr: "unexpected" };
+    };
+    const resolve = (terminal, env = {}) =>
+      resolveIdentity({
+        env: { SAFA_MESH_USER: "safa", SAFA_MESH_TOKEN: "tok", HC_TERMINAL_ID: terminal, ...env },
+        hcBin: "/mock/hc",
+        exec,
+      });
+    return { exec, gets, resolve };
+  }
+
+  it("resolveIdentity: a terminal's own safa.mesh label wins over its parent's", () => {
+    const hc = fakeHcTree({
+      t1: { labels: { "safa.mesh": "parent-chan" } },
+      t2: { parent: "t1", labels: { "safa.mesh": "own-chan" } },
+    });
+    const identity = hc.resolve("t2");
+    assert.deepEqual(identity.channels, ["own-chan"]);
+    assert.equal(identity.inheritedFrom, null);
+    assert.deepEqual(hc.gets, ["t2"], "a linked terminal never looks at its ancestors");
+  });
+
+  it("resolveIdentity: an unlinked sub-agent inherits its parent's channels", () => {
+    const hc = fakeHcTree({
+      t1: { labels: { "safa.mesh": "auth-refactor,sprint-14", "safa.role": "lead" } },
+      t2: { parent: "t1", name: "helper", labels: {} },
+    });
+    const identity = hc.resolve("t2");
+    assert.equal(identity.linked, true);
+    assert.deepEqual(identity.channels, ["auth-refactor", "sprint-14"]);
+    assert.equal(identity.defaultChannel, "auth-refactor");
+    assert.equal(identity.inheritedFrom, "t1");
+    // Only the channels are inherited; the sub-agent keeps its own identity.
+    assert.equal(identity.terminal, "t2");
+    assert.equal(identity.memberId, "safa/t2");
+    assert.equal(identity.agentName, "helper");
+    assert.equal(identity.role, "dev");
+    assert.deepEqual(resolveAuthorizedChannel(identity, "sprint-14"), { ok: true, channel: "sprint-14" });
+    assert.equal(resolveAuthorizedChannel(identity, "other").ok, false);
+  });
+
+  it("resolveIdentity: an own label with no valid channel falls back to the parent", () => {
+    const hc = fakeHcTree({
+      t1: { labels: { "safa.mesh": "parent-chan" } },
+      t2: { parent: "t1", labels: { "safa.mesh": "NOT VALID, ," } },
+    });
+    const identity = hc.resolve("t2");
+    assert.deepEqual(identity.channels, ["parent-chan"]);
+    assert.equal(identity.inheritedFrom, "t1");
+  });
+
+  it("resolveIdentity: inherits from the nearest linked ancestor (grandparent)", () => {
+    const hc = fakeHcTree({
+      t0: { labels: { "safa.mesh": "far-chan" } },
+      t1: { parent: "t0", labels: { "safa.mesh": "near-chan" } },
+      t2: { parent: "t1", labels: { "safa.mesh": "" } },
+      t3: { parent: "t2", labels: {} },
+    });
+    const identity = hc.resolve("t3");
+    assert.deepEqual(identity.channels, ["near-chan"]);
+    assert.equal(identity.inheritedFrom, "t1");
+    assert.deepEqual(hc.gets, ["t3", "t2", "t1"]);
+  });
+
+  it("resolveIdentity: stops on a parent cycle, a missing parent, and after 16 hops", () => {
+    const cycle = fakeHcTree({
+      t1: { parent: "t3", labels: {} },
+      t2: { parent: "t1", labels: {} },
+      t3: { parent: "t2", labels: {} },
+    });
+    const looped = cycle.resolve("t3");
+    assert.equal(looped.linked, false);
+    assert.deepEqual(looped.channels, []);
+    assert.equal(looped.inheritedFrom, null);
+    assert.deepEqual(cycle.gets, ["t3", "t2", "t1"], "each terminal is read once");
+
+    const selfParent = fakeHcTree({ t1: { parent: "t1", labels: {} } });
+    assert.equal(selfParent.resolve("t1").linked, false);
+    assert.deepEqual(selfParent.gets, ["t1"]);
+
+    // t2's parent no longer exists, so the linked t0 beyond it is out of reach.
+    const missing = fakeHcTree({
+      t0: { labels: { "safa.mesh": "chan" } },
+      t2: { parent: "gone", labels: {} },
+    });
+    const orphan = missing.resolve("t2");
+    assert.equal(orphan.linked, false);
+    assert.equal(orphan.inheritedFrom, null);
+    assert.deepEqual(missing.gets, ["t2", "gone"]);
+
+    // A chain c0 <- c1 <- ... <- c20 with only the root linked.
+    const chain = { c0: { labels: { "safa.mesh": "root-chan" } } };
+    for (let i = 1; i <= 20; i++) chain[`c${i}`] = { parent: `c${i - 1}`, labels: {} };
+    const near = fakeHcTree(chain);
+    const within = near.resolve("c16");
+    assert.deepEqual(within.channels, ["root-chan"], "the 16th ancestor is still reached");
+    assert.equal(within.inheritedFrom, "c0");
+    const far = fakeHcTree(chain);
+    const beyond = far.resolve("c17");
+    assert.equal(beyond.linked, false);
+    assert.equal(beyond.inheritedFrom, null);
+    assert.equal(far.gets.length, 17, "itself plus 16 ancestors");
+  });
+
+  it("resolveIdentity: an unlinked parent leaves the sub-agent unlinked", () => {
+    const hc = fakeHcTree({
+      t1: { labels: { "safa.role": "lead" } },
+      t2: { parent: "t1", labels: {} },
+    });
+    const identity = hc.resolve("t2");
+    assert.equal(identity.linked, false);
+    assert.deepEqual(identity.channels, []);
+    assert.equal(identity.inheritedFrom, null);
+    assert.equal(resolveAuthorizedChannel(identity, undefined).message, UNLINKED_ERROR_MESSAGE);
+  });
+
+  it("resolveIdentity: SAFA_MESH_CHANNELS override is used as is and never inherits", () => {
+    const hc = fakeHcTree({
+      t1: { labels: { "safa.mesh": "parent-chan" } },
+      t2: { parent: "t1", labels: {} },
+    });
+    const overridden = hc.resolve("t2", { SAFA_MESH_CHANNELS: "env-chan" });
+    assert.deepEqual(overridden.channels, ["env-chan"]);
+    assert.equal(overridden.inheritedFrom, null);
+
+    // An empty override means "unlinked", not "ask the parent".
+    const empty = hc.resolve("t2", { SAFA_MESH_CHANNELS: "" });
+    assert.equal(empty.linked, false);
+    assert.equal(empty.inheritedFrom, null);
+    assert.ok(!hc.gets.includes("t1"));
+  });
+
+  it("createMcpHandler reports inherited_from and re-reads the ancestor's label on every call", async () => {
+    const terminals = {
+      t1: { labels: { "safa.mesh": "auth-refactor" } },
+      t2: { parent: "t1", labels: {} },
+    };
+    const hc = fakeHcTree(terminals);
+    const paths = [];
+    const { callTool } = createMcpHandler({
+      env: { SAFA_MESH_NO_KEYCHAIN: "1", HC_TERMINAL_ID: "t2" },
+      exec: hc.exec,
+      hcBin: "/mock/hc",
+      loadConfig: () => ({ url: "http://hub.invalid", user: "safa", token: "tok" }),
+      hubRequest: async (_config, _method, pathname) => {
+        paths.push(pathname);
+        return { entries: [] };
+      },
+    });
+
+    const status = JSON.parse((await callTool("mesh_status")).content[0].text);
+    assert.equal(status.linked, true);
+    assert.deepEqual(status.channels, ["auth-refactor"]);
+    assert.equal(status.inherited_from, "t1");
+    assert.equal(status.memberId, "safa/t2");
+
+    assert.equal((await callTool("mesh_context_list")).isError, undefined);
+    assert.deepEqual(paths, ["/api/channels/auth-refactor/context"]);
+
+    // The human moves the parent to another channel, then unlinks it.
+    terminals.t1.labels = { "safa.mesh": "sprint-14" };
+    await callTool("mesh_context_list");
+    assert.equal(paths.at(-1), "/api/channels/sprint-14/context");
+
+    terminals.t1.labels = {};
+    const revoked = await callTool("mesh_context_list");
+    assert.equal(revoked.isError, true);
+    assert.equal(revoked.content[0].text, UNLINKED_ERROR_MESSAGE);
+    assert.equal(paths.length, 2, "nothing reaches the hub once the parent is unlinked");
+    const after = JSON.parse((await callTool("mesh_status")).content[0].text);
+    assert.equal(after.linked, false);
+    assert.equal(after.inherited_from, null);
+
+    // Linking the sub-agent itself: its own label wins and nothing is inherited.
+    terminals.t1.labels = { "safa.mesh": "auth-refactor" };
+    terminals.t2.labels = { "safa.mesh": "own-chan" };
+    const own = JSON.parse((await callTool("mesh_status")).content[0].text);
+    assert.deepEqual(own.channels, ["own-chan"]);
+    assert.equal(own.inherited_from, null);
+  });
+
   it("redactSecrets and displayHubUrl never surface the bearer token", () => {
     const token = "s3cr3t-token-value";
     assert.equal(

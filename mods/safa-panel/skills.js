@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { checking, home, notify, readTextFile, writeTextFile } from "herdr";
 import { hostJson, cli } from "./host.js";
-import { G, MONO, card, heading, mono, pill, empty } from "./ui.js";
+import { G, MONO, card, heading, folded, mono, pill, empty } from "./ui.js";
 
 // Each SKILL.md one level under the given folders (a trailing /* means every
 // folder inside), read by host.mjs: its path, then its front matter.
@@ -230,11 +230,12 @@ export class SkillsTab {
           this.intro = false;
           localStorage.setItem("skillsIntro", "hidden");
           cx.notify();
-        })))
-        .child(div().text_size(11.5).text_color(G.muted).child("A skill is a set of instructions an agent reads when a task calls for it, like a recipe card. Switch one off and the agent stops seeing it; nothing is deleted, and you can switch it back. Changes apply to new sessions."))
-        .child(h_flex().gap(8).items_center().flex_wrap()
-          .child(toggle("sk-legend", true, false)).child(mono("you can switch it", G.dim, 10.5))
-          .child(mono("🔒 managed by the app or your account", G.dim, 10.5)))))
+        }), "skills-intro"))
+        .when(!folded("skills-intro"), el => el
+          .child(div().text_size(11.5).text_color(G.muted).child("A skill is a set of instructions an agent reads when a task calls for it, like a recipe card. Switch one off and the agent stops seeing it; nothing is deleted, and you can switch it back. Changes apply to new sessions."))
+          .child(h_flex().gap(8).items_center().flex_wrap()
+            .child(toggle("sk-legend", true, false)).child(mono("you can switch it", G.dim, 10.5))
+            .child(mono("🔒 managed by the app or your account", G.dim, 10.5))))))
       .child(h_flex().gap(6).items_center()
         .child(Input.new(this.input).flex_1().h(26).px(10).rounded_full().border_1().border_color(G.line).bg(G.glass)
           .font_family(MONO).text_size(11).text_color(G.ink))
@@ -244,16 +245,16 @@ export class SkillsTab {
 
   cli(cli) {
     const [id, title] = cli, g = this.groups[id], q = this.query;
-    if (!g) return card().child(heading(title, mono("…", G.muted, 10.5))).child(empty("scanning skills…"));
-    if (g.error) return q ? null : card().child(heading(title)).child(mono(g.error, G.red, 10.5));
+    // A search shows its matches even in a card that is folded.
+    const fold = `skills-${id}`, open = q || !folded(fold);
+    if (!g) return card().child(heading(title, mono("…", G.muted, 10.5), fold)).when(open, el => el.child(empty("scanning skills…")));
+    if (g.error) return q ? null : card().child(heading(title, null, fold)).when(open, el => el.child(mono(g.error, G.red, 10.5)));
     const sections = g.sections.map(s => this.section(cli, s)).filter(Boolean);
     if (q && !sections.length) return null;
     const skills = g.sections.flatMap(s => s.skills);
     const off = skills.filter(k => !k.on).length;
-    const open = q || (this.open[id] ?? true);
     return card()
-      .child(h_flex().id(`sk-${id}`).cursor_pointer().on_click((_e, cx) => { this.open[id] = !(this.open[id] ?? true); cx.notify(); })
-        .child(div().flex_1().child(heading(title, mono(`${skills.length} skills${off ? ` · ${off} off` : ""} ${open ? "▾" : "▸"}`, G.muted, 10.5)))))
+      .child(heading(title, mono(`${skills.length} skills${off ? ` · ${off} off` : ""}`, G.muted, 10.5), fold))
       .when(open, el => el.children(sections));
   }
 

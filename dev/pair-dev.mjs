@@ -144,6 +144,11 @@ const COMMANDS = {
     agents[terminal].status = status;
     await publish();
   }],
+  screen: ["<t1|t2> <text>", "share that agent's screen (\\n for a new line), for hover and PEEK", async (rest) => {
+    const [terminal, ...words] = rest.split(" ");
+    await api("PUT", `/api/channels/${CH}/screens/${encodeURIComponent(`${PARTNER}/${terminal}`)}`, { text: words.join(" ").replaceAll("\\n", "\n") });
+    await publish();
+  }],
   leave: ["", "partner's agents go offline", async () => { present = false; await publish(); }],
   join: ["", "…and come back", async () => { present = true; await publish(); }],
   echo: ["<on|off>", "auto-reply to what you send the partner", async (rest) => { echo = rest === "on"; say(`echo ${echo ? "on" : "off"}`); }],

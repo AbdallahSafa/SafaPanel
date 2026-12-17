@@ -44,6 +44,7 @@ to `#dev-pair` (AGENTS → `+PAIR`). At the `partner>` prompt:
 | `note <key> <text>` / `unnote <key>` | live Shared Context updates (try it while you have the same note open in EDIT) |
 | `claim <scope>` / `release <scope>` | claim chips on the roster |
 | `status t2 blocked` / `leave` / `join` | roster status, partner going offline |
+| `screen t1 <text>` | a partner agent's shared screen: hover its roster row, or PEEK |
 | `echo on` | replies to whatever you send, so REPLY and compose round-trip |
 | `roster` | what the hub holds, including your linked agents |
 

@@ -10,6 +10,7 @@ export const UNLINKED_ERROR_MESSAGE =
 
 const EXEC_TIMEOUT_MS = 3000;
 const MAX_PPID_HOPS = 32;
+const MAX_PARENT_HOPS = 16;
 
 /**
  * Parse a comma-separated list (or array) of channel slugs.
@@ -326,6 +327,26 @@ function resolveTerminalByPpid({ pid = process.pid, hcBin, exec }) {
 }
 
 /**
+ * A sub-agent without a link of its own works in its parent's channels: follow
+ * `parent` in the hc details upwards to the nearest ancestor that is linked.
+ * Read afresh on every call, so unlinking the ancestor revokes the sub-agents too.
+ */
+function inheritChannels(terminal, details, { hcBin, exec }) {
+  const seen = new Set([terminal]);
+  let parent = details?.parent;
+  for (let i = 0; i < MAX_PARENT_HOPS; i++) {
+    if (typeof parent !== "string" || !parent.trim() || seen.has(parent)) break;
+    seen.add(parent);
+    const parentDetails = getTerminalDetails(parent, { hcBin, exec });
+    if (!parentDetails) break;
+    const channels = parseChannels(parentDetails.labels?.["safa.mesh"]);
+    if (channels.length > 0) return { channels, inheritedFrom: parent };
+    parent = parentDetails.parent;
+  }
+  return { channels: [], inheritedFrom: null };
+}
+
+/**
  * Determine git branch for a directory, or "" if not a git repo.
  */
 function detectGitBranch(cwd, { exec = defaultExec } = {}) {
@@ -375,10 +396,15 @@ export function resolveIdentity(options = {}) {
   const labels = details?.labels && typeof details.labels === "object" ? details.labels : {};
 
   let channels;
+  let inheritedFrom = null;
   if (hasChannelsOverride) {
     channels = parseChannels(env.SAFA_MESH_CHANNELS);
-  } else if (terminal && labels["safa.mesh"]) {
+  } else if (terminal) {
+    // The terminal's own label always wins; only without one ask its ancestors.
     channels = parseChannels(labels["safa.mesh"]);
+    if (channels.length === 0) {
+      ({ channels, inheritedFrom } = inheritChannels(terminal, details, { hcBin, exec }));
+    }
   } else {
     channels = [];
   }
@@ -413,6 +439,7 @@ export function resolveIdentity(options = {}) {
     branch,
     channels,
     defaultChannel: channels[0] ?? null,
+    inheritedFrom,
     memberId,
     hubUrl: config.url,
   };

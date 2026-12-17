@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { checking, home, readTextFile } from "herdr";
 import { host, hostJson, cli } from "./host.js";
-import { G, MONO, card, heading, mono, pill, meter, spark, tokens, empty } from "./ui.js";
+import { G, MONO, section, mono, pill, meter, spark, tokens, empty } from "./ui.js";
 
 const DAYS = 14;
 // Quotas cost agy a round trip to its server: ask at most this often unless asked.
@@ -291,11 +291,12 @@ export class UsageTab {
       }))));
   }
 
-  provider(title, data, color, right, body) {
-    const c = card().child(heading(title, data?.error ? mono("offline", G.red, 10) : right));
-    if (!data) return c.child(empty("reading…"));
-    if (data.error) return c.child(empty(data.error));
-    return body(c);
+  provider(id, title, data, right, body) {
+    return section(`usage-${id}`, title, data?.error ? mono("offline", G.red, 10) : right, (c) => {
+      if (!data) return c.child(empty("reading…"));
+      if (data.error) return c.child(empty(data.error));
+      return body(c);
+    });
   }
 
   // What differs between the cards: the pill, the limits and the stat chips.
@@ -326,7 +327,7 @@ export class UsageTab {
       .when(!here.length, el => el.child(empty("no agent CLI found on this machine")))
       .children(here.map(({ id, title, color }) => {
         const s = this[id], d = s && !s.error ? this.detail(id, s) : {};
-        return this.provider(title, s, color, d.right, (c) => c
+        return this.provider(id, title, s, d.right, (c) => c
           .child(this.limits(d.quota))
           .child(this.readout(s, color, d.extra))
           .child(this.stats(d.stats))

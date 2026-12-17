@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { terminals, agents, run, hc, shared, checking } from "herdr";
-import { G, MONO, card, heading, mono, pill, empty, basename } from "./ui.js";
+import { G, MONO, section, mono, pill, empty, basename } from "./ui.js";
 
 const LABEL = "safa.role";
 const MESH_LABEL = "safa.mesh";
@@ -28,6 +28,19 @@ export const ROLES = [
 const STATUS = { working: G.cyan, blocked: G.red, error: G.red, done: G.phosphor, idle: G.dim };
 // Who needs you first, then who is busy.
 const RANK = { blocked: 0, error: 0, working: 1, done: 2, idle: 3 };
+
+// A terminal's channels: its own safa.mesh label, else its nearest ancestor's,
+// so an agent's helpers are paired wherever it is. `from` is that ancestor's
+// address (null for its own label). `byAddress` maps every live terminal.
+export function meshOf(t, byAddress, own = t.labels?.[MESH_LABEL]) {
+  const mine = parseChannels(own);
+  if (mine.length) return { channels: mine, from: null };
+  for (let p = byAddress.get(t.parent), hops = 0; p && hops < 16; p = byAddress.get(p.parent), hops++) {
+    const channels = parseChannels(p.labels?.[MESH_LABEL]);
+    if (channels.length) return { channels, from: p.address };
+  }
+  return { channels: [], from: null };
+}
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
 const short = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -96,7 +109,9 @@ export class AgentsTab {
       const meshLabel = t.labels?.[MESH_LABEL] ?? "";
       if (this.pendingMesh[t.address] === meshLabel) delete this.pendingMesh[t.address];
       const meshRaw = this.pendingMesh[t.address] ?? meshLabel;
-      const meshChannels = parseChannels(meshRaw);
+      // Its own channels, else the ones it has through the agent that started it.
+      const mesh = meshOf(t, byAddress, meshRaw);
+      const meshFrom = byAddress.get(mesh.from);
       const parent = byAddress.get(t.parent);
       return {
         address: t.address,
@@ -109,7 +124,9 @@ export class AgentsTab {
         since: t.status_ms ?? panes.get(t.address)?.since ?? null,
         role: known ? manual : guess(`${t.name ?? ""} ${t.template ?? ""} ${title}`.toLowerCase(), leads.has(t.address)),
         manual: known,
-        meshChannels,
+        meshChannels: mesh.channels,
+        ownChannels: mesh.from ? [] : mesh.channels,
+        meshFrom: meshFrom ? meshFrom.name || clean(meshFrom.title) || meshFrom.address : null,
         meshRaw,
       };
     }).sort((a, b) => (RANK[a.status] ?? 3) - (RANK[b.status] ?? 3) || (b.since ?? 0) - (a.since ?? 0));
@@ -151,7 +168,7 @@ export class AgentsTab {
     for (const t of terminals()) {
       if (t.state === "live") parseChannels(t.labels?.[MESH_LABEL]).forEach(add);
     }
-    const linked = new Set(agent?.meshChannels ?? []);
+    const linked = new Set(agent?.ownChannels ?? []);
     return [...map.values()].filter(c => !c.archived || linked.has(c.id));
   }
 
@@ -214,11 +231,14 @@ export class AgentsTab {
   meshPill(agent, key) {
     const chs = agent.meshChannels ?? [];
     const linked = chs.length > 0;
-    const label = linked ? `#${short(chs[0], 10)}${chs.length > 1 ? `+${chs.length - 1}` : ""}` : "+PAIR";
-    const tip = linked
-      ? `Linked to ${chs.map(c => `#${c}`).join(", ")} (${MESH_LABEL}). Click to change or unlink.`
-      : "Private (not linked to Safa Mesh). Click to link to a channel.";
-    return pill(`mesh-${key}`, label, linked ? G.phosphor : G.muted, linked)
+    const inherited = Boolean(agent.meshFrom);
+    const label = linked ? `${inherited ? "↳" : ""}#${short(chs[0], 10)}${chs.length > 1 ? `+${chs.length - 1}` : ""}` : "+PAIR";
+    const tip = inherited
+      ? `In ${chs.map(c => `#${c}`).join(", ")} through ${agent.meshFrom}: an agent's helpers are paired with it. Click to give this one channels of its own.`
+      : linked
+        ? `Linked to ${chs.map(c => `#${c}`).join(", ")} (${MESH_LABEL}), and so are the agents it starts. Click to change or unlink.`
+        : "Private (not linked to Safa Mesh). Click to link to a channel.";
+    return pill(`mesh-${key}`, label, inherited ? G.cyan : linked ? G.phosphor : G.muted, linked)
       .px(7).text_size(9.5).tooltip(tip)
       .on_click((_e, cx) => {
         if (this.linking === key) {
@@ -246,7 +266,7 @@ export class AgentsTab {
   // Inline channel picker for safa.mesh (plus custom slug + UNLINK).
   meshEditor(agent, key) {
     const known = this.knownChannels(agent);
-    const linked = agent.meshChannels ?? [];
+    const linked = agent.ownChannels ?? [];
     return v_flex().gap(5).pl(25).pr(8).pb(5)
       .child(h_flex().flex_wrap().items_center().gap(5)
         .children(known.map(ch => {
@@ -371,9 +391,8 @@ export class AgentsTab {
       const body = r.id === "orchestrator"
         ? members.map(a => this.team(a, list))
         : members.map(a => this.row(a, r.id));
-      return card()
-        .child(heading(r.name, mono(busy ? `${busy} working / ${members.length}` : String(members.length), r.color, 10.5)))
-        .child(members.length ? v_flex().children(body) : empty("no agents"));
+      return section(`agents-${r.id}`, r.name, mono(busy ? `${busy} working / ${members.length}` : String(members.length), r.color, 10.5),
+        c => c.child(members.length ? v_flex().children(body) : empty("no agents")));
     });
 
     return v_flex().gap(10)

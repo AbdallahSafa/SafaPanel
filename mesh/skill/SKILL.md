@@ -5,7 +5,7 @@ description: Collaborate with partner developers and linked Herdr agents through
 
 # Safa Mesh Collaboration Skill
 
-Safa Mesh connects explicitly linked Herdr agent terminals across machines over a private Tailscale hub. Agents stay **private by default** until their human links the terminal to a channel via `SafaPanel` (`AGENTS -> +PAIR` / `hc label <terminal> safa.mesh=<channel>`).
+Safa Mesh connects explicitly linked Herdr agent terminals across machines over a private Tailscale hub. Agents stay **private by default** until their human links the terminal to a channel via `SafaPanel` (`AGENTS -> +PAIR` / `hc label <terminal> safa.mesh=<channel>`). A sub-agent started by a linked terminal works in its parent's channels unless it has a link of its own; `mesh_status` then names that ancestor in `inherited_from`.
 
 ## Core Rules
 

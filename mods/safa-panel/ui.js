@@ -27,12 +27,38 @@ export const G = {
 
 export const card = () => v_flex().p(12).gap(8).rounded(16).border_1().border_color(G.line).bg(G.glass);
 
-// "▸ SECTION" in phosphor mono, with an optional element on the right.
-export const heading = (text, right) => h_flex().items_center().gap(6)
-  .font_family(MONO).text_size(10.5).text_color(G.phosphor)
-  .child(div().child("▸"))
-  .child(div().flex_1().truncate().child(text.toUpperCase()))
-  .when(Boolean(right), el => el.child(right));
+// Which sections are folded away, by id: kept across restarts.
+let folds = {};
+try { folds = JSON.parse(localStorage.getItem("folds")) ?? {}; } catch { folds = {}; }
+export const folded = (id) => Boolean(folds[id]);
+export function setFolded(id, shut) {
+  folds = { ...folds, [id]: shut };
+  if (!shut) delete folds[id];
+  try { localStorage.setItem("folds", JSON.stringify(folds)); } catch { /* still folds until a restart */ }
+}
+
+// "▾ SECTION" in phosphor mono, with an optional element on the right. With a
+// `fold` id the arrow and title are a button that folds the section ("▸" when
+// shut); what is on the right keeps its own clicks.
+export const heading = (text, right, fold) => {
+  const shut = fold ? folded(fold) : false;
+  return h_flex().items_center().gap(6)
+    .font_family(MONO).text_size(10.5).text_color(G.phosphor)
+    .child(h_flex().id(`fold-${fold ?? text}`).flex_1().min_w_0().items_center().gap(6)
+      .when(Boolean(fold), el => el.cursor_pointer().hover(s => s.text_color(G.ink))
+        .tooltip(shut ? "Show this section" : "Hide this section")
+        .on_click((_e, cx) => { setFolded(fold, !shut); cx.notify(); }))
+      .child(div().child(fold && !shut ? "▾" : "▸"))
+      .child(div().flex_1().truncate().child(text.toUpperCase())))
+    .when(Boolean(right), el => el.child(right));
+};
+
+// A card under a heading that folds: `body(card)` adds what is under the
+// heading and returns the card, and is only called while the section is open.
+export const section = (fold, text, right, body) => {
+  const c = card().child(heading(text, right, fold));
+  return folded(fold) ? c : body(c) ?? c;
+};
 
 export const mono = (text, color = G.muted, size = 11) =>
   div().font_family(MONO).text_size(size).text_color(color).child(text);

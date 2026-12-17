@@ -6,7 +6,7 @@ import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { spaces, checking } from "herdr";
 import { openUrl } from "./host.js";
 import { readSecret, writeSecret, deleteSecret } from "./secrets.js";
-import { G, MONO, card, heading, mono, pill, empty } from "./ui.js";
+import { G, MONO, section, mono, pill, empty } from "./ui.js";
 
 const SERVICE = "linear-api-key";
 // The first workspace keeps the keychain account the single-key version used.
@@ -50,7 +50,6 @@ export class LinearTab {
     this.workspaces = stored("linear.workspaces", [{ account: FIRST }]);
     this.sessions = {};
     this.mine = localStorage.getItem("linear.mine") === "1";
-    this.folded = stored("linear.folded", {});
     this.input = InputState.new({ placeholder: "lin_api_…" });
     this.input.set_masked(true);
     this.input.on("submit", (_e, cx) => this.saveKey(cx));
@@ -200,21 +199,19 @@ export class LinearTab {
     this.load(cx);
   }
 
-  keyForm(title, text, error) {
-    return card()
-      .child(heading(title))
+  keyForm(fold, title, text, error) {
+    return section(fold, title, null, c => c
       .child(div().text_size(12).text_color(G.muted).child(text))
       .child(Input.new(this.input).h(34).px(10).rounded(10).border_1().border_color(G.lineHi).bg(G.track).font_family(MONO).text_size(11.5).text_color(G.ink))
       .child(h_flex().gap(6)
         .child(pill("lin-save", "SAVE KEY", G.phosphor, true).on_click((_e, cx) => this.saveKey(cx)))
         .child(pill("lin-open", "CREATE A KEY ↗", G.cyan, false).on_click(() => { openUrl("https://linear.app/settings/account/security"); })))
-      .when(Boolean(error), el => el.child(mono(error, G.red)));
+      .when(Boolean(error), el => el.child(mono(error, G.red))));
   }
 
   // Every saved workspace, and the way to add another.
   switcher(account) {
-    return card()
-      .child(heading(`Workspace for ${this.space()?.name ?? "this space"}`))
+    return section("linear-workspace", `Workspace for ${this.space()?.name ?? "this space"}`, null, c => c
       .child(v_flex().children(this.workspaces.map(w => h_flex().items_center().gap(6)
         .child(h_flex().id(`ws-${w.account}`).flex_1().min_w_0().gap(8).px(8).py(5).rounded(10).cursor_pointer()
           .hover(s => s.bg(G.glassHi)).on_click((_e, cx) => this.use(w.account, cx))
@@ -223,15 +220,14 @@ export class LinearTab {
         .child(pill(`ws-rm-${w.account}`, "✕", G.red, false).tooltip("Remove this workspace's key from the keychain")
           .on_click((_e, cx) => this.forget(w.account, cx))))))
       .child(h_flex().child(pill("ws-add", this.adding ? "CANCEL" : "ADD A WORKSPACE", G.cyan, false)
-        .on_click((_e, cx) => { this.adding = !this.adding; this.keyError = null; cx.notify(); })));
+        .on_click((_e, cx) => { this.adding = !this.adding; this.keyError = null; cx.notify(); }))));
   }
 
   chooser(ws, space, match) {
     const q = norm(this.search.value());
     const teams = ws.teams.filter(t => !q || norm(t.key).includes(q) || norm(t.name).includes(q));
     const why = match ? `Now: ${match.team.key}, ${match.why}.` : `No team matched “${space.name}”${space.branch ? ` or branch ${space.branch}` : ""}.`;
-    return card()
-      .child(heading(`Team for ${space.name}`))
+    return section("linear-team", `Team for ${space.name}`, null, c => c
       .child(div().text_size(11.5).text_color(match ? G.muted : G.amber).child(`${why} Your pick is remembered for ${this.where() || "this space"}.`))
       .when(ws.teams.length > 8, el => el.child(Input.new(this.search).h(28).px(10).rounded(10).border_1().border_color(G.line).bg(G.track).font_family(MONO).text_size(11).text_color(G.ink)))
       .child(v_flex()
@@ -243,7 +239,7 @@ export class LinearTab {
         .when(!teams.length, el => el.child(empty("no team matches the filter"))))
       .when(Boolean(match?.picked), el => el.child(h_flex()
         .child(pill("team-auto", "MATCH AUTOMATICALLY", G.muted, false).tooltip("Forget the pick: match by space name or branch")
-          .on_click((_e, cx) => this.pick(null, cx)))));
+          .on_click((_e, cx) => this.pick(null, cx))))));
   }
 
   issue(i) {
@@ -258,20 +254,15 @@ export class LinearTab {
 
   // One state's issues under a heading that folds them away.
   group(type, title, list) {
-    const folded = Boolean(this.folded[type]);
-    return card()
-      .child(div().id(`fold-${type}`).cursor_pointer()
-        // Read when clicked, not when drawn: the handler can outlive this render.
-        .on_click((_e, cx) => { this.folded = { ...this.folded, [type]: !this.folded[type] }; store("linear.folded", this.folded); cx.notify(); })
-        .child(heading(title, mono(`${list.length} ${folded ? "▸" : "▾"}`, G.muted, 10.5))))
-      .when(!folded, el => el.child(v_flex().children(list.map(i => this.issue(i)))));
+    return section(`linear-${type}`, title, mono(String(list.length), G.muted, 10.5),
+      c => c.child(v_flex().children(list.map(i => this.issue(i)))));
   }
 
   // What the shown workspace has to say: a key form, a problem, or its issues.
   body(ws, space) {
     if (ws.key === undefined) return [empty("reading keychain…")];
-    if (!ws.key) return [this.keyForm("Connect Linear", `Paste a personal API key (Settings › Security & access). It is stored in ${this.inFile ? "~/.config/safa-panel/secrets.json (this machine has no macOS keychain)" : "your macOS keychain"}.`, this.keyError)];
-    if (ws.error?.auth) return [this.keyForm("Linear key rejected", "Paste a new personal API key to replace it.", this.keyError ?? ws.error.text)];
+    if (!ws.key) return [this.keyForm("linear-connect", "Connect Linear", `Paste a personal API key (Settings › Security & access). It is stored in ${this.inFile ? "~/.config/safa-panel/secrets.json (this machine has no macOS keychain)" : "your macOS keychain"}.`, this.keyError)];
+    if (ws.error?.auth) return [this.keyForm("linear-rejected", "Linear key rejected", "Paste a new personal API key to replace it.", this.keyError ?? ws.error.text)];
     if (!ws.teams) return [ws.error ? mono(ws.error.text, G.red) : empty("loading teams…")];
     if (!ws.teams.length) return [mono("This Linear workspace has no teams your key can see.", G.red)];
     const match = this.match(ws), team = match?.team;
@@ -312,7 +303,7 @@ export class LinearTab {
           .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(10).text_color(G.dim).child(`// ${space.name}${space.branch ? ` @ ${space.branch}` : ""}`))
           .child(pill("lin-refresh", this.busy ? "…" : "↻", G.muted, false).on_click((_e, cx) => this.load(cx))))
         .when(this.switching, el => el.child(this.switcher(account)))
-        .when(this.switching && this.adding, el => el.child(this.keyForm("Add a workspace",
+        .when(this.switching && this.adding, el => el.child(this.keyForm("linear-add", "Add a workspace",
           "Each Linear workspace needs its own key: a key only opens the workspace it was created in. Switch to the other workspace in Linear, create a key there, and paste it here.", this.keyError))))
       .children(this.switching && this.adding ? [] : this.body(ws, space));
   }

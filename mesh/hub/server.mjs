@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { openDb } from './db.mjs';
+import { isValidOwner, isValidTerminal, openDb } from './db.mjs';
 import {
   attachWebSocketServer,
   DEFAULT_MAX_PAYLOAD_BYTES,
@@ -16,6 +16,8 @@ export const HUB_VERSION = '0.1';
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 7474;
 export const DEFAULT_MAX_BODY_BYTES = DEFAULT_MAX_PAYLOAD_BYTES;
+export const SCREEN_MAX_CHARS = 16384;
+export const DEFAULT_SCREEN_MAX_AGE_MS = 60000;
 
 function makeHttpError(status, code, message) {
   const err = new Error(message);
@@ -121,6 +123,25 @@ function decodeSegment(raw) {
   }
 }
 
+// Member ids are `${owner}/${terminal}`; owners never contain '/', terminals may.
+function isValidMemberId(memberId) {
+  const slash = memberId.indexOf('/');
+  return (
+    slash > 0 &&
+    isValidOwner(memberId.slice(0, slash)) &&
+    isValidTerminal(memberId.slice(slash + 1))
+  );
+}
+
+// Keep the end of the text (the bottom of a screen is the recent part).
+function capScreenText(text) {
+  if (text.length <= SCREEN_MAX_CHARS) return text;
+  const tail = text.slice(-SCREEN_MAX_CHARS);
+  // Don't start on the second half of a split surrogate pair.
+  const first = tail.charCodeAt(0);
+  return first >= 0xdc00 && first <= 0xdfff ? tail.slice(1) : tail;
+}
+
 function parseBoolParam(val) {
   if (!val) return false;
   const s = String(val).trim().toLowerCase();
@@ -134,6 +155,8 @@ export function createHub({
   token,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   heartbeatIntervalMs = 30000,
+  screenMaxAgeMs = DEFAULT_SCREEN_MAX_AGE_MS,
+  now = Date.now,
 } = {}) {
   if (typeof token !== 'string' || !token.trim()) {
     throw new Error('Hub requires a non-empty bearer token');
@@ -153,6 +176,24 @@ export function createHub({
     heartbeatIntervalMs,
     version: HUB_VERSION,
   });
+
+  // Agent screen previews: channel id -> (member id -> { text, updated_at }).
+  // Ephemeral by design: memory only, never in SQLite, never broadcast.
+  const screens = new Map();
+
+  function freshScreens(channelId) {
+    const byMember = screens.get(channelId);
+    if (!byMember) return null;
+    const cutoff = now() - screenMaxAgeMs;
+    for (const [memberId, screen] of byMember) {
+      if (screen.updated_at < cutoff) byMember.delete(memberId);
+    }
+    if (byMember.size === 0) {
+      screens.delete(channelId);
+      return null;
+    }
+    return byMember;
+  }
 
   async function handleRequest(req, res) {
     let url;
@@ -257,6 +298,7 @@ export function createHub({
               sendError(res, 404, 'not_found', `Channel '${channelId}' not found`);
               return;
             }
+            screens.delete(channelId);
             ws.broadcast({ type: 'channel.updated', channel_id: channelId });
             sendJson(res, 200, { ok: true });
             return;
@@ -278,7 +320,8 @@ export function createHub({
             sendError(res, 404, 'not_found', `Channel '${channelId}' not found`);
             return;
           }
-          sendJson(res, 200, snapshot);
+          const fresh = freshScreens(channelId);
+          sendJson(res, 200, { ...snapshot, screens: fresh ? [...fresh.keys()] : [] });
           return;
         }
 
@@ -397,6 +440,46 @@ export function createHub({
               message,
             });
             sendJson(res, 200, { message });
+            return;
+          }
+          sendError(res, 405, 'method_not_allowed', `Method ${method} not allowed`);
+          return;
+        }
+
+        // /api/channels/:id/screens/:member
+        if (segments.length === 5 && subresource === 'screens') {
+          const memberId = decodeSegment(segments[4]);
+          if (!isValidMemberId(memberId)) {
+            sendError(res, 400, 'validation_error', 'Member id must look like owner/terminal');
+            return;
+          }
+          if (method === 'GET') {
+            const screen = freshScreens(channelId)?.get(memberId);
+            if (!screen) {
+              sendError(res, 404, 'not_found', `No fresh screen for '${memberId}'`);
+              return;
+            }
+            sendJson(res, 200, { screen: { member_id: memberId, ...screen } });
+            return;
+          }
+          if (method === 'PUT') {
+            const body = await readJsonBody(req, maxBodyBytes);
+            if (typeof body.text !== 'string' || body.text === '') {
+              sendError(res, 400, 'validation_error', 'text must be a non-empty string');
+              return;
+            }
+            let byMember = freshScreens(channelId);
+            if (!byMember) {
+              byMember = new Map();
+              screens.set(channelId, byMember);
+            }
+            byMember.set(memberId, { text: capScreenText(body.text), updated_at: now() });
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          if (method === 'DELETE') {
+            freshScreens(channelId)?.delete(memberId);
+            sendJson(res, 200, { ok: true });
             return;
           }
           sendError(res, 405, 'method_not_allowed', `Method ${method} not allowed`);
